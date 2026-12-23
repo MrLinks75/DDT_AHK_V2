@@ -89,7 +89,9 @@ a checkbox or a button, each labeled with its key.
   1–2-second full-bar melts are all handled. If a phase turns out to be a
   visual artifact, it's thrown away as if it never happened.
 - Prefer full control? Set `Manually Start and Stop DPS Phases = true` and use
-  **F3** to start/stop phases yourself.
+  **F3** to start/stop phases yourself. Recording starts instantly and only F3
+  ends it: inventory trips, idle time, wipes and kills never stop, reset or
+  discard it.
 
 ## The graph
 

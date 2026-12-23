@@ -310,6 +310,9 @@ class PhaseSim {
     q_active := false
     q_since := 0
     q_low := 0
+    recover_since := 0      ; rise-dump confirm clocks (recovery / wipe)
+    wipe_since := 0
+    good_rise_since := 0    ; pending suspicious (>2%) last_good rise
     min_reported := 999.0   ; lowest ENVELOPED hp ever reported (hold check)
     peak_hist := []
     peak := 0.0
@@ -318,20 +321,67 @@ class PhaseSim {
     damage_gap_s := 0.0
     eff_window := 1.0       ; adaptive dps window (widens on sparse events)
     ; tunables mirror the script defaults
+    prev_seen := 0, bar_jump := 0, name_ok := 0, name_retry := 0, kills := 0
+    is_default := false
+    manual := false         ; manual (F3) phase: frozen timeout disabled
     static MIN_DROP := 0.25, CONFIRM_MS := 500, TRICKLE_MS := 1500
     static ENV_MS := 1200, FROZEN_MS := 8000, BIG_DROP := 8, BIG_CONFIRM_MS := 1500
+    static RISE_CONFIRM_MS := 1000, UNHIDE_SUPPRESS_MS := 1000, GOOD_RISE_MS := 600
+
+    ; mirrors the manual (F3 / change_phase) start block: sentinel baselines
+    ; anchor to the current reading on the first dps tick
+    manual_start() {
+        this.manual := true
+        this.active := true
+        this.start_time := this.now
+        this.started_at := this.now
+        this.time_of_last_damage := this.now
+        this.pending := -1
+        this.phase_start_baseline := 999
+        this.phase_min := 999
+        this.phase_base := 999
+        this.total := 0
+        this.peak := 0
+        this.peak_hist := []
+        this.highest := 0
+        this.last_damage_event := 0
+        this.damage_gap_s := 0
+        this.eff_window := 1.0
+    }
 
     step(raw, name_visible := true) {
         this.now += 30
 
         ; --- hidden-bar hold / unhide flush + warmup (as in the script) ---
-        if (raw <= 0 && this.last_good > 3) {
+        if (raw > 0) {
+            if (this.prev_seen > 0 && raw > this.prev_seen + 10)
+                this.bar_jump := this.now
+            else if (this.prev_seen > 0 && raw < this.prev_seen - 40)
+                this.bar_jump := Max(this.bar_jump, this.now - 1000)
+            this.prev_seen := raw
+        }
+        ; --- kill: the bar vanishing at low hp moments after damage ---
+        if (raw <= 0 && this.active && !this.manual && !this.bar_hidden
+            && this.last_good > 0 && this.last_good <= 10
+            && (!this.bar_jump || this.now - this.bar_jump > 1500)
+            && (this.now - this.last_unhide) > 1500
+            && (this.now - this.time_of_last_damage) < 1500) {
+            this.total := Max((this.phase_base <= 500 ? this.phase_base : this.last_good) * this.boss_max_hp / 100, this.total)
+            this.kills += 1
+            this.end(false)
+            this.last_good := -1, this.last_env := -1, this.last_fast := -1
+            this.pending := -1
+            this.hp_hist := [], this.env_hist := []
+            return
+        }
+        if (raw <= 0 && this.last_env > 3) {
             if (!this.bar_hidden)
                 this.hidden_since := this.now
             this.bar_hidden := true
-            raw := this.last_good
+            this.good_rise_since := 0   ; false-high frames don't ripen while hidden
+            raw := this.last_env
             if (this.active) {
-                if ((this.now - this.hidden_since) < PhaseSim.FROZEN_MS)
+                if (this.manual || (this.now - this.hidden_since) < PhaseSim.FROZEN_MS)
                     this.time_of_last_damage := this.now
                 else
                     this.end(false)
@@ -343,10 +393,23 @@ class PhaseSim {
                 this.last_hidden_ms := this.now - this.hidden_since
                 this.hp_hist := []
                 this.env_hist := []
-                this.warmup := 2
+                this.warmup := 5
             }
-            if (raw > 0 && !this.q_active)
-                this.last_good := raw
+            ; rise-guarded last_good: a reading >2% above the held value only
+            ; sticks after persisting ~0.6s (false fuller bars in transitions)
+            if (raw > 0 && !this.q_active) {
+                if (this.last_good < 0 || raw <= this.last_good + 2) {
+                    this.last_good := raw
+                    this.good_rise_since := 0
+                } else {
+                    if (!this.good_rise_since)
+                        this.good_rise_since := this.now
+                    if (this.now - this.good_rise_since >= PhaseSim.GOOD_RISE_MS) {
+                        this.last_good := raw
+                        this.good_rise_since := 0
+                    }
+                }
+            }
         }
 
         this.hp_hist.Push(raw)
@@ -366,33 +429,47 @@ class PhaseSim {
                 hp := entry[2]
 
         ; --- quarantine w/ any-size OCR gate (the inventory-spike fix) ---
-        if (this.last_env >= 0 && !this.bar_hidden) {
-            if ((this.last_env - hp) > PhaseSim.BIG_DROP
-                && ((this.last_env - hp) > 40 || (this.now - this.last_unhide) > 800)) {
-                if (!this.q_active) {
-                    this.q_active := true
-                    this.q_since := this.now
-                    this.q_low := hp
-                    if ((this.last_env - hp) > 40)
-                        this.last_good := this.last_env
-                }
-                keeps_sinking := hp < this.q_low - 0.5
-                this.q_low := Min(this.q_low, hp)
-                if (!keeps_sinking && this.now - this.q_since < PhaseSim.BIG_CONFIRM_MS)
-                    hp := this.last_env
-                else if (!keeps_sinking && !name_visible) {
-                    this.q_since := this.now + 2000 - PhaseSim.BIG_CONFIRM_MS
-                    hp := this.last_env
-                } else {
+        ; --- implausible jumps held until the boss name vouches for them ---
+        if (this.last_env >= 0) {
+            hp_drop := this.last_env - hp
+            if (this.bar_hidden)
+                hp := this.last_env
+            else if (hp_drop > PhaseSim.BIG_DROP || (this.manual && hp_drop < -2 && this.last_env > 0)) {
+                if (this.name_ok && this.now - this.name_ok <= 1000) {
                     this.q_active := false
-                    this.hidden_since := this.q_since
+                    chunk := this.q_since - this.last_unhide > 1500
+                    if (chunk)
+                        this.hidden_since := this.q_since
                     this.last_unhide := this.now
-                    this.last_hidden_ms := Max(this.now - this.q_since, 0)
+                    this.last_hidden_ms := this.now - this.hidden_since
+                    if (chunk && this.last_hidden_ms <= PhaseSim.BIG_CONFIRM_MS + 500)
+                        this.last_hidden_ms := 0
+                } else {
+                    if (!this.q_active) {
+                        this.q_active := true
+                        this.q_since := this.now
+                        this.q_low := hp
+                    }
+                    keeps_sinking := hp < this.q_low - 0.5
+                    this.q_low := Min(this.q_low, hp)
+                    menu_return := hp_drop <= 40 && this.now - this.last_unhide <= 800
+                    if ((keeps_sinking || menu_return || this.now - this.q_since >= PhaseSim.BIG_CONFIRM_MS)
+                        && this.now >= this.name_retry) {
+                        visible_ms := this.now - Max(this.last_unhide, this.q_since)
+                        if (visible_ms > (this.is_default ? 4000 : 15000) || name_visible) {
+                            this.name_ok := this.now
+                            this.q_active := false
+                            this.hp_hist := []
+                            this.env_hist := []
+                            this.warmup := 3
+                        } else
+                            this.name_retry := this.now + 1000
+                    }
+                    hp := this.last_env
                 }
             } else
                 this.q_active := false
-        } else if (this.bar_hidden && this.q_active)
-            hp := this.last_env
+        }
 
         ; --- auto phase start (fast_hp based, as in the script) ---
         if (!this.active && this.last_fast >= 0 && !this.bar_hidden && !this.q_active) {
@@ -436,9 +513,9 @@ class PhaseSim {
 
         ; --- damage accumulation (envelope based) + lump guard + peak ---
         if (this.active) {
-            if (this.phase_min > 500) {
+            if (this.phase_min > 500 || this.phase_base <= 0) {
                 this.phase_min := hp
-                if (this.phase_base > 500)
+                if (this.phase_base > 500 || this.phase_base <= 0)
                     this.phase_base := hp
             }
             if (hp < this.phase_min || hp > this.phase_min + 2)
@@ -459,8 +536,8 @@ class PhaseSim {
                 this.eff_window := Max(1, Min(this.damage_gap_s * 1.5, 5))
                 ; catch-up lump guard: restart the peak window on damage
                 ; landing right after the bar returned from a REAL blackout
-                ; (> 2s) - occlusion flickers must not wipe the windows
-                if (this.last_unhide && this.last_hidden_ms > 2000
+                ; (> 1s) - occlusion flickers must not wipe the windows
+                if (!this.manual && this.last_unhide && this.last_hidden_ms > 1000
                     && this.now - this.last_unhide < 1500) {
                     this.peak_hist := []
                     this.lump_clears += 1
@@ -478,12 +555,37 @@ class PhaseSim {
                 this.highest := Max(this.highest, this.total / elapsed)
         }
 
-        ; --- full-recovery artifact dump (fast_hp based) ---
-        if (this.active && this.phase_start_baseline <= 500 && fast >= this.phase_start_baseline - 0.01)
-            this.end(true)
+        ; --- wipe/reset dump: armed by a rise to >= 99.5, must persist 1s of
+        ;     consecutive visible ticks, none within 1s of an unhide ---
+        if (this.active && !this.manual && hp >= 99.5 && !this.bar_hidden
+            && (this.now - this.last_unhide) > PhaseSim.UNHIDE_SUPPRESS_MS
+            && (this.wipe_since || (this.last_env >= 0 && hp > this.last_env + 0.001))) {
+            if (!this.wipe_since)
+                this.wipe_since := this.now
+            if (this.now - this.wipe_since >= PhaseSim.RISE_CONFIRM_MS) {
+                this.wipe_since := 0
+                this.end(true)
+            }
+        } else
+            this.wipe_since := 0
 
-        ; --- frozen-bar end ---
-        if (this.active && this.now - this.time_of_last_damage >= PhaseSim.FROZEN_MS)
+        ; --- full-recovery artifact dump (fast_hp based), with the same
+        ;     1s persist + unhide-suppression confirm (inventory-swap fix) ---
+        if (this.active && !this.manual && this.phase_start_baseline <= 500
+            && fast >= this.phase_start_baseline - 0.01
+            && !this.bar_hidden && !this.q_active
+            && (this.now - this.last_unhide) > PhaseSim.UNHIDE_SUPPRESS_MS) {
+            if (!this.recover_since)
+                this.recover_since := this.now
+            if (this.now - this.recover_since >= PhaseSim.RISE_CONFIRM_MS) {
+                this.recover_since := 0
+                this.end(true)
+            }
+        } else
+            this.recover_since := 0
+
+        ; --- frozen-bar end (disabled in manual mode, as in the script) ---
+        if (this.active && !this.manual && this.now - this.time_of_last_damage >= PhaseSim.FROZEN_MS)
             this.end(false)
 
         this.last_env := hp
@@ -696,6 +798,320 @@ test_phase_start()
 }
 
 ; ============================================================
+; 5b. rapid inventory swap-spam mid-phase (reported: graph
+;     disappears / tracker pauses on quick inventory swaps)
+;     transition frames can read as a false bar ABOVE the phase
+;     baseline; the old instant rise-dumps killed the phase
+; ============================================================
+test_inventory_swaps()
+{
+    log("[5b] rapid inventory swaps mid-phase")
+
+    ; L: 5 swaps in ~6s, each swap bracketed by false-high transition frames
+    ;    (85% vs the 80% baseline) - phase must survive the whole burst
+    sim := PhaseSim()
+    Loop 67
+        sim.step(80)
+    hp := 80.0
+    Loop 200 {                    ; 6s steady damage down to 70
+        hp -= 0.05
+        sim.step(hp)
+    }
+    assert(sim.active, "L: phase running before the swaps")
+    Loop 5 {                      ; ~1.2s per swap:
+        Loop 3                    ;   open transition, false 85% frames
+            sim.step(85, false)
+        Loop 25                   ;   0.75s inventory (bar gone)
+            sim.step(0, false)
+        Loop 3                    ;   close transition, false 85% frames
+            sim.step(85, false)
+        Loop 15                   ;   0.45s back on the real bar
+            sim.step(hp)
+    }
+    assert(sim.active, "L: phase STILL running after 5 swaps in ~6s (was dumped)")
+    assert(sim.dumped = 0, "L: no artifact dump fired during the swaps")
+    Loop 100 {                    ; damage resumes after the swap burst
+        hp -= 0.05
+        sim.step(hp)
+    }
+    Loop 400                      ; flat -> frozen end records the phase
+        sim.step(hp)
+    expected := (80 - hp) / 100 * sim.boss_max_hp
+    got := sim.recorded.Length ? sim.recorded[1] : -1
+    assert(sim.recorded.Length = 1, "L: exactly one phase recorded after the swaps")
+    assert(got > 0 && Abs(got - expected) < 0.05 * expected,
+        "L: damage correct through the swaps (~" Round(expected) ", got " Round(got) ")")
+    assert(sim.max_total_seen <= expected * 1.05,
+        "L: false-high frames never spiked the damage total")
+
+    ; M: transition frames reading a FULL bar (wipe territory) in one quick
+    ;    swap - neither the wipe dump nor the recovery dump may fire
+    sim := PhaseSim()
+    Loop 67
+        sim.step(90)
+    hp := 90.0
+    Loop 100 {
+        hp -= 0.05
+        sim.step(hp)
+    }
+    Loop 3
+        sim.step(100, false)
+    Loop 20
+        sim.step(0, false)
+    Loop 3
+        sim.step(100, false)
+    Loop 200 {
+        hp -= 0.05
+        sim.step(hp)
+    }
+    assert(sim.active && sim.dumped = 0,
+        "M: full-bar transition frames in a swap don't dump the phase")
+
+    ; N: a REAL wipe (bar risen to full and staying) must still dump, just
+    ;    ~1s later than the old instant check
+    sim := PhaseSim()
+    Loop 67
+        sim.step(90)
+    hp := 90.0
+    Loop 100 {
+        hp -= 0.05
+        sim.step(hp)
+    }
+    Loop 100                      ; 3s of full bar, boss name visible
+        sim.step(100)
+    assert(!sim.active && sim.dumped >= 1 && sim.recorded.Length = 0,
+        "N: sustained rise to full still dumps the phase (confirmed, not lost)")
+
+    ; O: swap-spam while teammates keep shooting - damage done during the
+    ;    hidden stretches must still be counted when the bar returns
+    sim := PhaseSim()
+    Loop 67
+        sim.step(95)
+    hp := 95.0
+    Loop 150 {
+        hp -= 0.05
+        sim.step(hp)
+    }
+    Loop 4 {                      ; 4 swaps; teammates deal 1.5% per swap
+        Loop 2
+            sim.step(hp + 8, false)   ; false-high open transition
+        Loop 30
+            sim.step(0, false)
+        hp -= 1.5
+        Loop 25
+            sim.step(hp)
+    }
+    Loop 400
+        sim.step(hp)
+    expected := (95 - hp) / 100 * sim.boss_max_hp
+    got := sim.recorded.Length ? sim.recorded[1] : -1
+    assert(sim.recorded.Length = 1 && sim.dumped = 0,
+        "O: phase survives 4 swaps with teammate damage in between")
+    assert(got > 0 && Abs(got - expected) < 0.05 * expected,
+        "O: teammate damage during swaps all counted (~" Round(expected) ", got " Round(got) ")")
+
+    ; P: MANUAL mode (F3) - the reported "tracks once or twice then
+    ;    disappears after going into my inv like 2x". manual phases carry
+    ;    sentinel baselines so the recovery dump never applies to them; the
+    ;    killer was the >= 99.5 wipe dump firing instantly on false FULL-bar
+    ;    transition frames. it must hold through both visits now
+    sim := PhaseSim()
+    Loop 67
+        sim.step(100)
+    sim.manual_start()
+    hp := 100.0
+    Loop 100 {                    ; 3s of damage - "tracks for a bit"
+        hp -= 0.08
+        sim.step(hp)
+    }
+    Loop 2 {                      ; two quick inventory visits
+        Loop 3
+            sim.step(100, false)  ; transition frames read a FULL false bar
+        Loop 40                   ; 1.2s in the inventory
+            sim.step(0, false)
+        Loop 3
+            sim.step(100, false)
+        Loop 20                   ; 0.6s back in game
+            sim.step(hp)
+    }
+    assert(sim.active && sim.dumped = 0,
+        "P: manual (F3) phase survives 2 inventory visits with full-bar false frames")
+    Loop 100 {                    ; damage continues after the visits
+        hp -= 0.08
+        sim.step(hp)
+    }
+    Loop 60                       ; ~2s settle so the 1.2s envelope catches up
+        sim.step(hp)
+    sim.end(false)                ; F3 again: manual stop records the phase
+    expected := (100 - hp) / 100 * sim.boss_max_hp
+    got := sim.recorded.Length ? sim.recorded[1] : -1
+    assert(sim.recorded.Length = 1 && got > 0 && Abs(got - expected) < 0.05 * expected,
+        "P: manual phase damage correct across the swaps (~" Round(expected) ", got " Round(got) ")")
+
+    ; ...and not even a sustained full bar ends a MANUAL phase: only F3 does
+    sim := PhaseSim()
+    Loop 67
+        sim.step(90)
+    sim.manual_start()
+    hp := 90.0
+    Loop 100 {
+        hp -= 0.05
+        sim.step(hp)
+    }
+    Loop 100                      ; 3s of sustained full bar (real reset)
+        sim.step(100)
+    assert(sim.active && sim.dumped = 0,
+        "P2: sustained full bar does not dump a manual phase")
+
+    ; Q: the reported 7-inventory rotation, each visit longer than the frozen
+    ;    timeout, teammates dealing damage meanwhile: one unbroken recording
+    sim := PhaseSim()
+    Loop 67
+        sim.step(100)
+    sim.manual_start()
+    hp := 100.0
+    Loop 7 {
+        Loop 100 {
+            hp -= 0.05
+            sim.step(hp)
+        }
+        Loop 400                  ; 12s in the inventory
+            sim.step(0, false)
+        hp -= 1
+    }
+    Loop 60
+        sim.step(hp)
+    assert(sim.active && sim.dumped = 0 && sim.recorded.Length = 0,
+        "Q: manual phase survives 7 inventory visits of 12s")
+    assert(sim.lump_clears = 0, "Q: recorded samples never wiped after a visit")
+    expected := (100 - hp) / 100 * sim.boss_max_hp
+    assert(Abs(sim.total - expected) < 0.01 * expected,
+        "Q: total covers the whole rotation (~" Round(expected) ", got " Round(sim.total) ")")
+
+    ; S: raw readings recorded live on CARL (2026-12-23): inventory ui as a
+    ;    jumping false bar, which used to read as the whole boss dying
+    ;    [raw hp, ms]; the name is hidden until the bar is back at 95.7
+    sim := PhaseSim()
+    Loop 67
+        sim.step(100)
+    sim.manual_start()
+    Loop 100
+        sim.step(95.899)
+    for f in [[93.375, 110], [89.274, 60], [87.855, 60], [80.442, 110], [95.899, 210],
+        [1.104, 110], [95.899, 110], [57.256, 110], [84.069, 110], [0, 1600],
+        [28.707, 900], [0, 860], [95.741, 3000], [93.218, 60], [0, 1600],
+        [28.391, 540], [0, 2300], [14.511, 350], [0, 900], [28.707, 3500], [0, 500]]
+        Loop f[2] // 30
+            sim.step(f[1], f[1] = 95.741)
+    Loop 100
+        sim.step(95.584)
+    assert(sim.max_total_seen <= 442000, "S: recorded inventory frames never spike the damage (max " Round(sim.max_total_seen) ")")
+    assert(Abs(sim.total - 441600) < 1, "S: total correct afterwards (got " Round(sim.total) ")")
+
+    ; S2: the same menu frames in AUTO mode, right after damage: no spike, no
+    ;     false kill off the 1.1% frame, no dump, phase carries on
+    sim := PhaseSim()
+    Loop 67
+        sim.step(100)
+    hp := 100.0
+    Loop 100 {
+        hp -= 0.041
+        sim.step(hp)
+    }
+    Loop 7 {
+        for f in [[93.375, 110], [89.274, 60], [87.855, 60], [80.442, 110], [hp, 210],
+            [1.104, 110], [hp, 110], [57.256, 110], [84.069, 110], [1.104, 60], [0, 1600],
+            [28.707, 900], [0, 860], [14.511, 350], [0, 300]]
+            Loop f[2] // 30
+                sim.step(f[1], false)
+        Loop 3                    ; menu closing: name back before the real bar
+            sim.step(28.707, true)
+        Loop 60 {
+            hp -= 0.01
+            sim.step(hp)
+        }
+    }
+    Loop 50
+        sim.step(hp)
+    expected := (100 - hp) / 100 * sim.boss_max_hp
+    assert(sim.active && sim.kills = 0 && sim.dumped = 0 && sim.recorded.Length = 0,
+        "S2: auto phase survives 7 inventory visits with recorded false frames")
+    assert(sim.max_total_seen <= expected + 1 && Abs(sim.total - expected) < 1,
+        "S2: no spike in auto mode (~" Round(expected) ", got " Round(sim.total) ", max " Round(sim.max_total_seen) ")")
+
+    ; S3: a real full-bar melt in 1.5s is still a kill worth the whole bar
+    sim := PhaseSim()
+    Loop 67
+        sim.step(100)
+    hp := 100.0
+    Loop 49 {
+        hp -= 2
+        sim.step(hp)
+    }
+    Loop 10
+        sim.step(0, false)
+    assert(sim.kills = 1 && sim.recorded.Length = 1 && Abs(sim.recorded[1] - 10000000) < 1,
+        "S3: real 1.5s melt still recorded as a kill")
+
+    ; U: one hit chunking the bar: counted in full, and part of the peak dps
+    for to in [65, 50, 20] {
+        sim := PhaseSim()
+        Loop 67
+            sim.step(80)
+        hp := 80.0
+        Loop 100 {
+            hp -= 0.02
+            sim.step(hp)
+        }
+        Loop 120
+            sim.step(to)
+        want := (80 - to) * 100000
+        assert(Abs(sim.total - want) < 1 && sim.peak > want * 0.8,
+            "U: " (80 - to) "% chunk counted (" Round(sim.total) ") and in the peak (" Round(sim.peak) ")")
+    }
+    ; ...and dying right after a 55% chunk is a kill worth the whole bar
+    sim := PhaseSim()
+    Loop 67
+        sim.step(60)
+    hp := 60.0
+    Loop 100 {
+        hp -= 0.02
+        sim.step(hp)
+    }
+    Loop 20
+        sim.step(5)
+    Loop 10
+        sim.step(0, false)
+    assert(sim.kills = 1 && Abs(sim.recorded[1] - 6000000) < 1, "U: 60 -> 5% chunk then death is a kill")
+
+    ; T: big real catch-up on a boss whose name can't be read still lands
+    sim := PhaseSim()
+    sim.is_default := true
+    Loop 67
+        sim.step(100, false)
+    sim.manual_start()
+    Loop 50
+        sim.step(100, false)
+    Loop 100
+        sim.step(0, false)
+    Loop 200
+        sim.step(80, false)
+    assert(Abs(sim.total - 2000000) < 1, "T: 20% catch-up accepted without a readable name (got " Round(sim.total) ")")
+
+    ; R: F3 pressed before any bar was ever seen anchors to the first reading
+    sim := PhaseSim()
+    sim.manual_start()
+    Loop 50
+        sim.step(0, false)
+    Loop 50
+        sim.step(80)
+    assert(sim.active && sim.max_total_seen = 0, "R: no phantom damage when the bar appears")
+    Loop 100
+        sim.step(75)
+    assert(Abs(sim.total - 500000) < 1, "R: damage counts from the first real reading (got " Round(sim.total) ")")
+}
+
+; ============================================================
 ; 6. time-series csv writer (issue 5) - the end_dps_phase block
 ; ============================================================
 test_timeseries()
@@ -709,28 +1125,30 @@ test_timeseries()
     total := 0
     Loop 300 {
         total += 1000
-        burst_hist.Push([t, total])
+        burst_hist.Push([t, total + (A_Index > 200 ? 5000000 : 0), 87.654, A_Index > 200 ? 5000000 : 0])  ; menu lump at 20s
         t += 100
     }
     ; --- verbatim writer block from end_dps_phase ---
-    ts := "time_s,total_damage,dps_1s`r`n"
+    ts := "time_s,total_damage,dps_1s,raw_hp_pct`r`n"
     j := 1
     for e in burst_hist
     {
         while (e[1] - burst_hist[j][1] > 1000)
             j += 1
         span := (e[1] - burst_hist[j][1]) / 1000
-        dps1 := (span > 0) ? Round((e[2] - burst_hist[j][2]) / span) : 0
-        ts .= Round((e[1] - dps_start_time) / 1000, 2) "," Round(e[2]) "," dps1 "`r`n"
+        dps1 := (span > 0) ? Round(((e[2] - e[4]) - (burst_hist[j][2] - burst_hist[j][4])) / span) : 0
+        ts .= Round((e[1] - dps_start_time) / 1000, 2) "," Round(e[2]) "," dps1 "," Round(e[3], 3) "`r`n"
     }
     ; --- checks ---
     rows := StrSplit(RTrim(ts, "`r`n"), "`r`n")
-    assert(rows[1] = "time_s,total_damage,dps_1s", "header row correct")
+    assert(rows[1] = "time_s,total_damage,dps_1s,raw_hp_pct", "header row correct")
     assert(rows.Length = 301, "300 samples -> 301 rows (got " rows.Length ")")
     r2 := StrSplit(rows[2], ",")
-    assert(r2[1] = "0.25" && r2[2] = "1000", "first row: t=0.25s (backdated start respected), dmg=1000")
+    assert(r2[1] = "0.25" && r2[2] = "1000" && r2[4] = "87.654", "first row: t=0.25s (backdated start respected), dmg=1000")
     rLast := StrSplit(rows[301], ",")
-    assert(rLast[1] = "30.15" && rLast[2] = "300000", "last row: t=30.15s, dmg=300000")
+    assert(rLast[1] = "30.15" && rLast[2] = "5300000", "last row: t=30.15s, dmg=5300000 (lump kept in the total)")
+    rLump := StrSplit(rows[203], ",")
+    assert(rLump[3] = "10000", "menu lump stays out of dps_1s (got " rLump[3] ")")
     ; sample density ~10/s
     density := (rows.Length - 1) / ((30.15 - 0.25))
     assert(density >= 10, "recorded density " Round(density, 1) "/s (>= 10/s required)")
@@ -757,7 +1175,7 @@ test_timeseries()
 ; 7. bossHealthPercentage on real bitmaps (VERBATIM copy incl. the
 ;    contiguity check) - the white-pill false bar from the screenshot
 ; ============================================================
-#Include "D:\Downloads\drive-download-20260718T143231Z-1-001\Gdip_all.ahk"
+#Include "%A_ScriptDir%\..\Gdip_all.ahk"
 global boss_health_colors := Map()
 global res1080p := 1
 
@@ -984,6 +1402,7 @@ test_flush_decision()
 test_number_gating()
 test_watchdog()
 test_phase_start()
+test_inventory_swaps()
 test_timeseries()
 test_pixels()
 
