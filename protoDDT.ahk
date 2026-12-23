@@ -125,10 +125,13 @@ global bossnameLocationOverride := ""
 global calibrateHotkey := ""            ; unbound unless set in settings
 global edit_mode := 0
 global graph_rebuilding := 0      ; surface is being torn down / rebuilt - don't render
-global manualDPSPhases := 0
+global manualDPSPhases := 0      ; only F3 may start recordings, no automatic phases
+global phase_manual := false     ; the running recording was started with F3
 global isUltraWide := 0
 global boss_health_colors := Map()
 global separateWindow := 0
+global savePhaseHistory := 1  ; write phases.csv + graph png + best records
+global enableCsvLogger := 1   ; allow the F11 measurement logger
 
 get_settings()
 
@@ -145,8 +148,17 @@ global phase_peak_dps := 0
 global phase_hp_start := 0
 global phase_hp_end := 0
 global phase_killed := 0
-global savePhaseHistory := 1  ; write phases.csv + graph png + best records
-global enableCsvLogger := 1   ; allow the F11 measurement logger
+global measuring := 0         ; the measure-boss-HP loop is running
+global calibrating := 0       ; the calibration wizard is running
+global phase_min_hp := 999
+global phase_total_baseline := 999
+global phase_banked := 0      ; manual mode: damage from before a wipe / refill
+global phase_tail := 0        ; manual mode: hp% already gone that the 1.2s filter hasn't counted yet
+global kill_tick := 0         ; when the bar vanished in what may be a kill
+global kill_sure := false     ; the last damage was enough to finish the boss off
+global last_damage_event_tick := 0
+global boss_pinned := false   ; picked by hand in F6: detection must not override it
+global name_seen := false     ; ocr read a boss name since that pick
 global phase_ttfd := 0        ; seconds from bar appearing to the phase starting
 global burst_hist := []       ; [tick, total, raw hp%, lump] (~10/s) for burst-window stats + the data csv
 global phase_lump := 0        ; damage that landed as menu catch-up; counts in the total, not in dps stats
@@ -215,44 +227,44 @@ if (separateWindow)
 }
 Else if (res1080p)
 {
-    bossGui := Gui("-Caption +AlwaysOnTop +ToolWindow +LastFound +E0x20")
+    bossGui := Gui("-DPIScale -Caption +AlwaysOnTop +ToolWindow +LastFound +E0x20")
     bossGui.BackColor := "010101"
-    bossGui.SetFont("s12 c" textColor (boldText ? " Bold" : ""), textFont)
+    bossGui.SetFont(px_font(12) " c" textColor (boldText ? " Bold" : ""), textFont)
 
     ; health cluster (center): percent above total health
-    bossGui.SetFont("s14")
+    bossGui.SetFont(px_font(14))
     bossGui.Add("Text", "x860 y1012 w200 h26 vPercentHealth +0x200 +Center")
-    bossGui.SetFont("s11")
+    bossGui.SetFont(px_font(11))
     bossGui.Add("Text", "x810 y1042 w300 h20 vTotalHealth +0x200 +Center")
 
     ; phase cluster (right): labels above values, aligned columns
-    bossGui.SetFont("s10")
+    bossGui.SetFont(px_font(10))
     bossGui.Add("Text", "x1320 y1012 w160 h18 vGUI_dps_phase +0x200 +Center")
     bossGui.Add("Text", "x1520 y1012 w160 h18 vGUI_time_to_kill +0x200 +Center")
-    bossGui.SetFont("s12")
+    bossGui.SetFont(px_font(12))
     bossGui.Add("Text", "x1320 y1032 w160 h24 vDPSDuration +0x200 +Center")
     bossGui.Add("Text", "x1520 y1032 w160 h24 vTimeToKill +0x200 +Center")
 
     ; dps cluster flanking the health block: labels above values
-    bossGui.SetFont("s10")
+    bossGui.SetFont(px_font(10))
     bossGui.Add("Text", "x660 y1012 w200 h18 vGUI_burst +0x200 +Center")
     bossGui.Add("Text", "x1060 y1012 w200 h18 vGUI_sustained +0x200 +Center")
 
     if (DPSatCrosshair)
     {
-        bossGui.SetFont("s8")
+        bossGui.SetFont(px_font(8))
         bossGui.Add("Text", "x760 y530 w200 h20 vHighestDPS +0x200 +Center")
         bossGui.Add("Text", "x960 y530 w200 h20 vAverageDPS +0x200 +Center")
     }
     Else
     {
-        bossGui.SetFont("s12")
+        bossGui.SetFont(px_font(12))
         bossGui.Add("Text", "x660 y1032 w200 h24 vHighestDPS +0x200 +Center")
         bossGui.Add("Text", "x1060 y1032 w200 h24 vAverageDPS +0x200 +Center")
     }
 
     ; tracker state dot: gray idle, blue boss locked, orange phase running
-    bossGui.SetFont("s9 c777777")
+    bossGui.SetFont(px_font(9) " c777777")
     bossGui.Add("Text", "x842 y1016 w16 h16 vdot_idle +0x200 +Center", Chr(0x25CF))
     bossGui.SetFont("c6FB7FF")
     bossGui.Add("Text", "x842 y1016 w16 h16 vdot_locked +0x200 +Center Hidden", Chr(0x25CF))
@@ -264,44 +276,44 @@ Else if (res1080p)
 }
 Else
 {
-    bossGui := Gui("-Caption +AlwaysOnTop +ToolWindow +LastFound +E0x20")
+    bossGui := Gui("-DPIScale -Caption +AlwaysOnTop +ToolWindow +LastFound +E0x20")
     bossGui.BackColor := "010101"
-    bossGui.SetFont("s18 c" textColor (boldText ? " Bold" : ""), textFont)
+    bossGui.SetFont(px_font(18) " c" textColor (boldText ? " Bold" : ""), textFont)
 
     ; health cluster (center): big percent above total health
-    bossGui.SetFont("s20")
+    bossGui.SetFont(px_font(20))
     bossGui.Add("Text", "x200 y1342 w400 h40 vPercentHealth +0x200 +Center")
-    bossGui.SetFont("s14")
+    bossGui.SetFont(px_font(14))
     bossGui.Add("Text", "x200 y1386 w400 h30 vTotalHealth +0x200 +Center")
 
     ; phase cluster (right): labels above values, aligned columns
-    bossGui.SetFont("s12")
+    bossGui.SetFont(px_font(12))
     bossGui.Add("Text", "x950 y1342 w200 h24 vGUI_dps_phase +0x200 +Center")
     bossGui.Add("Text", "x1150 y1342 w200 h24 vGUI_time_to_kill +0x200 +Center")
-    bossGui.SetFont("s16")
+    bossGui.SetFont(px_font(16))
     bossGui.Add("Text", "x950 y1368 w200 h36 vDPSDuration +0x200 +Center")
     bossGui.Add("Text", "x1150 y1368 w200 h36 vTimeToKill +0x200 +Center")
 
     ; dps cluster flanking the health block: labels above values
-    bossGui.SetFont("s12")
+    bossGui.SetFont(px_font(12))
     bossGui.Add("Text", "x0 y1342 w200 h24 vGUI_burst +0x200 +Center")
     bossGui.Add("Text", "x600 y1342 w200 h24 vGUI_sustained +0x200 +Center")
 
     if (DPSatCrosshair)
     {
-        bossGui.SetFont("s12")
+        bossGui.SetFont(px_font(12))
         bossGui.Add("Text", "x190 y690 w200 h50 vHighestDPS +0x200 +Center")
         bossGui.Add("Text", "x410 y690 w200 h50 vAverageDPS +0x200 +Center")
     }
     Else
     {
-        bossGui.SetFont("s16")
+        bossGui.SetFont(px_font(16))
         bossGui.Add("Text", "x0 y1368 w200 h36 vHighestDPS +0x200 +Center")
         bossGui.Add("Text", "x600 y1368 w200 h36 vAverageDPS +0x200 +Center")
     }
 
     ; tracker state dot: gray idle, blue boss locked, orange phase running
-    bossGui.SetFont("s9 c777777")
+    bossGui.SetFont(px_font(9) " c777777")
     bossGui.Add("Text", "x184 y1352 w16 h16 vdot_idle +0x200 +Center", Chr(0x25CF))
     bossGui.SetFont("c6FB7FF")
     bossGui.Add("Text", "x184 y1352 w16 h16 vdot_locked +0x200 +Center Hidden", Chr(0x25CF))
@@ -343,8 +355,7 @@ if (includeDPSCalculations)
     }
 }
 
-if !(separateWindow)
-    SetTimer(check_destiny_open, 500)
+SetTimer(check_destiny_open, 500)
 global currently_shown := 1
 
 ; ---- dps graph window (layered, click-through, drawn with gdi+) ----
@@ -399,7 +410,7 @@ init_graph()
     global
     if IsObject(graphGui)
         return
-    graphGui := Gui("-Caption +AlwaysOnTop +ToolWindow +E0x80000 +E0x20")
+    graphGui := Gui("-DPIScale -Caption +AlwaysOnTop +ToolWindow +E0x80000 +E0x20")
     graphGui.Show("NA x" graph_x " y" graph_y " w" graph_w " h" graph_h)
     graphGui.Hide()
     graph_hbm := CreateDIBSection(graph_w, graph_h)
@@ -415,7 +426,17 @@ init_graph()
 if (autoDetectBoss)
     SetTimer(auto_detect_tick, autoDetectIntervalSeconds * 1000)
 
+OnExit(save_on_exit)
+
 return
+
+; close, reload and ctrl+esc must not throw away a running recording
+save_on_exit(*)
+{
+    global dps_phase_active
+    if (dps_phase_active)
+        try end_dps_phase()
+}
 
 get_settings()
 {
@@ -432,6 +453,7 @@ get_settings()
     global copySummaryHotkey, healthbarLocationOverride, bossnameLocationOverride, calibrateHotkey
     global savePhaseHistory, enableCsvLogger, quickMenuHotkey, damageTestHotkey
 
+    global settings_warnings := ""
     settings := FileRead("settings.txt")
 
     ; Parse each line of the settings
@@ -466,7 +488,7 @@ get_settings()
         else if (setting == "DPS Numbers Near Crosshair")
             DPSatCrosshair := ParseBooleanValue(value)
         else if (setting == "Decimal Places in Main Health Percentage")
-            decimalPlacesHealthPercentage := value
+            decimalPlacesHealthPercentage := read_number(setting, value, decimalPlacesHealthPercentage, 0, 10)
         else if (setting == "Include Estimated Boss Health")
             includeEstimatedBossHealth := ParseBooleanValue(value)
         else if (setting == "Show Damage Dealt Instead of Boss Health")
@@ -490,21 +512,21 @@ get_settings()
         else if (setting == "Ultrawide 1440p Monitor")
             isUltraWide := ParseBooleanValue(value)
         else if (setting == "Phase Start Minimum Drop Percent")
-            phaseStartMinDrop := value
+            phaseStartMinDrop := read_number(setting, value, phaseStartMinDrop, 0, 100)
         else if (setting == "Phase Start Confirm Seconds")
-            phaseStartConfirmSeconds := value
+            phaseStartConfirmSeconds := read_number(setting, value, phaseStartConfirmSeconds, 0, 60)
         else if (setting == "Phase End After Frozen Seconds")
-            phaseEndFrozenSeconds := value
+            phaseEndFrozenSeconds := read_number(setting, value, phaseEndFrozenSeconds, 1, 3600)
         else if (setting == "Max Instant Drop Percent")
-            maxInstantDropPercent := value
+            maxInstantDropPercent := read_number(setting, value, maxInstantDropPercent, 0.5, 100)
         else if (setting == "Big Drop Confirm Seconds")
-            bigDropConfirmSeconds := value
+            bigDropConfirmSeconds := read_number(setting, value, bigDropConfirmSeconds, 0, 60)
         else if (setting == "Show DPS Graph")
             showDPSGraph := ParseBooleanValue(value)
         else if (setting == "Auto Detect Boss")
             autoDetectBoss := ParseBooleanValue(value)
         else if (setting == "Auto Detect Interval Seconds")
-            autoDetectIntervalSeconds := value
+            autoDetectIntervalSeconds := read_number(setting, value, autoDetectIntervalSeconds, 0.2, 600)
         else if (setting == "Graph Curves")
         {
             graph_curves := 0
@@ -521,7 +543,7 @@ get_settings()
                 graph_curves := 7
         }
         else if (setting == "DPS Interval Seconds")
-            dpsWindowSeconds := value
+            dpsWindowSeconds := read_number(setting, value, dpsWindowSeconds, 0.1, 60)
         else if (setting == "CSV Log Hotkey")
             csvLogHotkey := value
         else if (setting == "Copy Phase Summary Hotkey")
@@ -535,11 +557,11 @@ get_settings()
         else if (setting == "Graph Edit Hotkey")
             graphEditHotkey := value
         else if (setting == "Graph Layout")
-            graphLayoutOverride := value
+            graphLayoutOverride := read_region(setting, value)
         else if (setting == "Healthbar Location")
-            healthbarLocationOverride := value
+            healthbarLocationOverride := read_region(setting, value)
         else if (setting == "Bossname Location")
-            bossnameLocationOverride := value
+            bossnameLocationOverride := read_region(setting, value)
         else if (setting == "Calibrate Hotkey")
             calibrateHotkey := value
         else if (setting == "Encounter Context")
@@ -547,9 +569,27 @@ get_settings()
         else if (setting == "Encounter Context Hotkey")
             encounterContextHotkey := value
         else if (setting == "Brightness Level")
-            brightnessLevel := value
+            brightnessLevel := Integer(read_number(setting, value, brightnessLevel, 2, 7))
         else if (setting == "Colorblind Setting")
             ColorBlind := value
+    }
+
+    if !RegExMatch(ColorBlind, "i)^(Normal|Deuteranopia|Protanopia|Tritanopia)$")
+    {
+        settings_warnings .= "`nColorblind Setting = " ColorBlind "  (using Normal)"
+        ColorBlind := "Normal"
+    }
+    ColorBlind := StrTitle(ColorBlind)
+    try Gui().SetFont("c" textColor)
+    catch
+    {
+        settings_warnings .= "`nGUI Text Color = " textColor "  (using white)"
+        textColor := "white"
+    }
+    if (settings_warnings)
+    {
+        ToolTip "Check these lines in settings.txt:" settings_warnings, 100, 100
+        SetTimer(clear_tooltip, -8000)
     }
 
     brightnessIndex := brightnessLevel - 1
@@ -598,6 +638,25 @@ get_settings()
     Return
 }
 
+; a typo in a number must not take the tracker down: keep the default instead
+read_number(name, value, fallback, low, high)
+{
+    global settings_warnings
+    if (IsNumber(value) && value >= low && value <= high)
+        return value + 0
+    settings_warnings .= "`n" name " = " value "  (using " fallback ")"
+    return fallback
+}
+
+read_region(name, value)
+{
+    global settings_warnings
+    if (value = "" || RegExMatch(value, "^-?\d+\|-?\d+\|[1-9]\d*\|[1-9]\d*$"))
+        return value
+    settings_warnings .= "`n" name " = " value "  (ignored)"
+    return ""
+}
+
 ; Helper function to parse boolean values from the settings file
 ParseBooleanValue(value) {
     if (value == "true" || value == "1" || value == "True" || value == "TRUE")
@@ -605,6 +664,9 @@ ParseBooleanValue(value) {
     else
         return 0
 }
+
+; font size that stays the same in pixels at any windows scaling
+px_font(points) => "s" Round(points * 96 / A_ScreenDPI)
 
 ; set a bossHealth GUI control if it exists (some controls are only created for certain settings)
 gset(name, value) {
@@ -619,12 +681,32 @@ set_tracker_state(state) {
         try bossGui["dot_" s].Visible := (s = state)
 }
 
+; is the window at the healthbar's position the game (or our own overlay)?
+destiny_at_bar()
+{
+    global healthbar_location
+    c := StrSplit(healthbar_location, "|")
+    x := c[1] + c[3] // 2, y := c[2] + 1
+    hwnd := DllCall("WindowFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "Ptr")
+    root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+    try return Trim(WinGetTitle(root)) = "Destiny 2"
+    return false
+}
+
 ; hide the gui if destiny isnt currently in focus - our own quick menu /
 ; settings windows count as "in game" so using them doesn't pause tracking
 check_destiny_open()
 {
     global currently_shown, bossGui, quickGui, settingsGui
-    active_ok := WinActive("Destiny 2")
+    if (separateWindow)
+    {
+        ; the info window can sit on a second monitor while something else has
+        ; focus, so what counts is whether the bar's spot shows the game
+        currently_shown := destiny_at_bar() ? 1 : 0
+        return
+    }
+    active_ok := 0
+    try active_ok := Trim(WinGetTitle("A")) = "Destiny 2"  ; exact: browser tabs mention it too
     if (!active_ok && IsObject(quickGui) && WinActive("ahk_id " quickGui.Hwnd))
         active_ok := 1
     if (!active_ok && IsObject(settingsGui) && WinActive("ahk_id " settingsGui.Hwnd))
@@ -794,14 +876,19 @@ graph_tick()
         ; phase time running backwards means these samples are from a new phase
         if (graph_samples.Length && elapsed_time < graph_samples[graph_samples.Length][1])
             graph_samples := []
-        graph_samples.Push([elapsed_time, current_dps, total_damage, phase_lump])
-        ; very long phases: thin to every other sample so render cost and
-        ; memory stay flat (timestamps keep the curves' shape correct)
-        if (graph_samples.Length > 6000)  ; 10 min at 10/s before thinning
+        add_graph_sample()
+        ; long phases: thin to every other sample so render cost and memory
+        ; stay flat (timestamps keep the curves' shape, dps spikes are kept).
+        ; the graph is a few hundred pixels wide; the csv keeps every sample
+        if (graph_samples.Length > 1200)
         {
             thinned := []
             Loop graph_samples.Length // 2
-                thinned.Push(graph_samples[A_Index * 2])
+            {
+                kept := graph_samples[A_Index * 2]
+                kept[5] := Max(kept[5], graph_samples[A_Index * 2 - 1][5])
+                thinned.Push(kept)
+            }
             graph_samples := thinned
         }
         if (!graph_visible)
@@ -828,6 +915,24 @@ graph_tick()
             graph_linger_until := 0
         }
     }
+}
+
+; [time, average dps, total, menu lump, real-time dps]. the dps is worked out
+; once here: redoing it for every sample on each redraw starved the tracker
+add_graph_sample()
+{
+    global graph_samples, elapsed_time, current_dps, total_damage, phase_lump, dps_effective_window
+    graph_samples.Push([elapsed_time, current_dps, total_damage, phase_lump, 0])
+    i := graph_samples.Length
+    j := i
+    while (j > 1 && elapsed_time - graph_samples[j-1][1] < dps_effective_window)
+        j -= 1
+    ; divide by at least the full window: early samples with only a sliver of
+    ; history would otherwise multiply one hp-column step into a huge fake
+    ; spike. the window self-widens on sparse column-stepped damage (see the
+    ; tracker's adaptive window)
+    span := Max(elapsed_time - graph_samples[j][1], dps_effective_window)
+    graph_samples[i][5] := ((total_damage - phase_lump) - (graph_samples[j][3] - graph_samples[j][4])) / span
 }
 
 ; draws the dps + damage curves with axis marks onto the layered graph window
@@ -884,23 +989,11 @@ graph_render_body()
             if (sample[3] > peak_dmg)
                 peak_dmg := sample[3]
 
-        inst_series := []
         peak_series := []
         run_peak := 0
-        Loop n
+        for sample in graph_samples
         {
-            i := A_Index
-            j := i
-            while (j > 1 && graph_samples[i][1] - graph_samples[j-1][1] < dps_effective_window)
-                j -= 1
-            ; divide by at least the full window: early samples with only a
-            ; sliver of history would otherwise multiply one hp-column step
-            ; into a huge fake spike. the window self-widens on sparse
-            ; column-stepped damage (see the tracker's adaptive window)
-            span := Max(graph_samples[i][1] - graph_samples[j][1], dps_effective_window)
-            inst_val := ((graph_samples[i][3] - graph_samples[i][4]) - (graph_samples[j][3] - graph_samples[j][4])) / span
-            inst_series.Push(inst_val)
-            run_peak := Max(run_peak, inst_val)
+            run_peak := Max(run_peak, sample[5])
             peak_series.Push(run_peak)
         }
         scale_dps := Max(run_peak, 0.0001)
@@ -941,7 +1034,7 @@ graph_render_body()
             i := A_Index
             px := Round(plot_l + (graph_samples[i][1] / t_max) * (plot_r - plot_l), 1)
             sep := (i = 1 ? "" : "|")
-            dps_points .= sep px "," Round(plot_b - (inst_series[i] / scale_dps) * (plot_b - plot_t), 1)
+            dps_points .= sep px "," Round(plot_b - (graph_samples[i][5] / scale_dps) * (plot_b - plot_t), 1)
             peak_points .= sep px "," Round(plot_b - (peak_series[i] / scale_dps) * (plot_b - plot_t), 1)
             dmg_points .= sep px "," Round(plot_b - (graph_samples[i][3] / peak_dmg) * (plot_b - plot_t), 1)
         }
@@ -966,11 +1059,11 @@ graph_render_body()
         }
 
         if (graph_curves & 1)
-            Gdip_TextToGraphics(graph_G, "dps " FormatWithCommas(Round(inst_series[n], 0)), "x8 y3 Left cffe8a032 r4 s10 NoWrap", graph_font, graph_w, graph_h)
+            Gdip_TextToGraphics(graph_G, "dps " FormatWithCommas(Round(graph_samples[n][5], dmg_decimals())), "x8 y3 Left cffe8a032 r4 s10 NoWrap", graph_font, graph_w, graph_h)
         if (graph_curves & 2)
-            Gdip_TextToGraphics(graph_G, "peak " FormatWithCommas(Round(run_peak, 0)), "x0 y3 Center cffe0564a r4 s10 NoWrap", graph_font, graph_w, graph_h)
+            Gdip_TextToGraphics(graph_G, "peak " FormatWithCommas(Round(run_peak, dmg_decimals())), "x0 y3 Center cffe0564a r4 s10 NoWrap", graph_font, graph_w, graph_h)
         if (graph_curves & 4)
-            Gdip_TextToGraphics(graph_G, "dmg " FormatWithCommas(Round(graph_samples[n][3], 0)), "x-8 y3 Right cff6fb7ff r4 s10 NoWrap", graph_font, graph_w, graph_h)
+            Gdip_TextToGraphics(graph_G, "dmg " FormatWithCommas(Round(graph_samples[n][3], dmg_decimals())), "x-8 y3 Right cff6fb7ff r4 s10 NoWrap", graph_font, graph_w, graph_h)
         Gdip_TextToGraphics(graph_G, Round(t_max, 0) "s", "x-6 y" (plot_b+1) " Right cbfd8d8d8 r4 s8 NoWrap", graph_font, graph_w, graph_h)
     }
     else if (edit_mode)
@@ -994,6 +1087,8 @@ nice_step(range, target := 4)
 
 short_num(v)
 {
+    if (boss_max_hp <= 100)
+        return Round(v, 2)
     if (v >= 1000000)
         return Round(v / 1000000, 1) "M"
     if (v >= 1000)
@@ -1035,7 +1130,7 @@ build_quick_menu()
     quickGui.Add("Checkbox", "xm w330 vQMCurveDmg", "Graph curve: total damage").OnEvent("Click", qm_curves)
     quickGui.Add("Checkbox", "xm w330 vQMHistory", "Save phase history (csv + png + best records)").OnEvent("Click", qm_history)
     quickGui.Add("Checkbox", "xm w330 vQMLoggerOn", "Allow the measurement logger   [F11]").OnEvent("Click", qm_logger_enable)
-    quickGui.Add("Checkbox", "xm w330 vQMManual", "Manual phase mode (start/stop with F3)").OnEvent("Click", qm_manual)
+    quickGui.Add("Checkbox", "xm w330 vQMManual", "Only record with F3 (no automatic phases)").OnEvent("Click", qm_manual)
     quickGui.Add("Checkbox", "xm w330 vQMAutoDetect", "Auto boss detection (OCR)").OnEvent("Click", qm_autodetect)
 
     quickGui.SetFont("Bold")
@@ -1187,9 +1282,19 @@ qm_context(ctrl, *)
 ; resolution - writes the regions to settings.txt and applies them live
 calibrate_bar(*)
 {
+    global calibrating
+    if (calibrating)
+        return
+    calibrating := 1
+    try run_calibration()
+    finally
+        calibrating := 0
+}
+
+run_calibration()
+{
     global healthbar_location, bossname_location, stop_loop
     global healthbarLocationOverride, bossnameLocationOverride
-    stop_loop := 1  ; stop any running tracker so the region switch is clean
     CoordMode "Mouse", "Screen"
     ToolTip "Calibration 1/2:`nhover the mouse over the LEFT end of the boss healthbar,`nthen press Space (Esc cancels)", 100, 100
     if !calibrate_wait_key()
@@ -1213,6 +1318,7 @@ calibrate_bar(*)
     }
     barw := x2 - x1
     bary := Round((y1 + y2) / 2)
+    stop_loop := 1  ; stop any running tracker so the region switch is clean
     ; 3 rows around the pointed line; name region uses the same ratios as the
     ; built-in 1080p values (71% of the bar width, starting just under it)
     healthbar_location := x1 "|" (bary - 1) "|" barw "|3"
@@ -1322,7 +1428,7 @@ toggle_csv_log(*)
             stats := "hits: " csv_hits ", avg hit: " Round(avg_hit, 3) "%"
                 . (avg_hp != "" ? " (" FormatWithCommas(avg_hp) " hp)" : "")
                 . (hpm != "" ? ", hits/min: " hpm : "")
-            FileAppend "# " stats "`r`n", csv_log_file
+            try FileAppend "# " stats "`r`n", csv_log_file
             stats := "CSV logging OFF`n" stats
         }
         ToolTip stats, 100, 100
@@ -1336,6 +1442,8 @@ csv_log_tick()
     global csv_env, csv_candidate, csv_stable
     global csv_hits, csv_hit_sum, csv_first_hit_t, csv_last_hit_t
     global healthbar_location, boss_max_hp, currently_shown
+    global maxInstantDropPercent, tracking_active, current_boss
+    static csv_seen_since := 0, csv_name_ok := 0, csv_name_retry := 0
     ; destiny not focused: the capture would be the desktop, whose pixels can
     ; read as a bar - log nothing and drop stability
     if (!currently_shown)
@@ -1351,6 +1459,7 @@ csv_log_tick()
     Gdip_DisposeImage(pBitmap)
     if (raw <= 0)  ; bar not visible (menu/death) - drop stability, log nothing
     {
+        csv_seen_since := A_TickCount
         csv_hist := []
         csv_env := []
         csv_candidate := -1
@@ -1387,6 +1496,29 @@ csv_log_tick()
         return
     if (csv_last_hp >= 0 && Abs(csv_candidate - csv_last_hp) < 0.02)
         return
+    ; same rule as the tracker: a big jump needs the boss name on screen, or
+    ; the inventory's false bar gets logged as a huge hit. a logger is often
+    ; used on unknown bosses, so without a name a bar visible for 4s will do
+    csv_drop := csv_last_hp - csv_candidate
+    if (csv_last_hp >= 0 && (csv_drop > maxInstantDropPercent || csv_drop < -2)
+        && A_TickCount - csv_name_ok > 1500)
+    {
+        if (A_TickCount < csv_name_retry)
+            return
+        name_ms := (tracking_active && !InStr(current_boss, "default") && !name_unreadable()) ? 15000 : 4000
+        if (A_TickCount - csv_seen_since > name_ms || ocr_detect_name() != "")
+        {
+            ; settle again on frames taken after the name was seen
+            csv_name_ok := A_TickCount
+            csv_hist := []
+            csv_env := []
+            csv_candidate := -1
+            csv_stable := 0
+        }
+        else
+            csv_name_retry := A_TickCount + 1000
+        return
+    }
     if (csv_base_hp < 0)
         csv_base_hp := csv_candidate
     dmg_pct := csv_base_hp - csv_candidate                        ; cumulative since logging started
@@ -1394,7 +1526,10 @@ csv_log_tick()
     dmg_hp := (boss_max_hp > 0) ? Round(dmg_pct / 100 * boss_max_hp) : ""
     hit_hp := (boss_max_hp > 0) ? Round(hit_pct / 100 * boss_max_hp) : ""
     t := Round((A_TickCount - csv_log_start) / 1000, 3)
-    FileAppend t "," Round(csv_candidate, 4) "," Round(dmg_pct, 4) "," Round(hit_pct, 4) "," dmg_hp "," hit_hp "`r`n", csv_log_file
+    ; locked file (open in excel): retry next tick, csv_last_hp is still the old value
+    try FileAppend t "," Round(csv_candidate, 4) "," Round(dmg_pct, 4) "," Round(hit_pct, 4) "," dmg_hp "," hit_hp "`r`n", csv_log_file
+    catch
+        return
     if (hit_pct > 0)  ; real hits only (not the baseline row / rebaselines)
     {
         csv_hits += 1
@@ -1584,7 +1719,7 @@ update_best_record()
         prev_dmg := StrSplit(rows[key], ",")[2] + 0
     if (total_damage <= prev_dmg)
         return 0
-    rows[key] := key "," Round(total_damage) "," current_dps "," Round(phase_peak_dps) "," elapsed_time "," A_YYYY "-" A_MM "-" A_DD
+    rows[key] := key "," Round(total_damage, dmg_decimals()) "," current_dps "," Round(phase_peak_dps, dmg_decimals()) "," elapsed_time "," A_YYYY "-" A_MM "-" A_DD
     out := "boss,damage,avg_dps,peak_dps,duration_s,date`r`n"
     for , line in rows
         out .= line "`r`n"
@@ -1593,6 +1728,24 @@ update_best_record()
     f.Close()
     return prev_dmg > 0
 
+}
+
+; "default" bosses have 100 hp, so their damage is a percentage
+dmg_decimals() => boss_max_hp <= 100 ? 3 : 0
+
+; append to a file that may be locked (open in excel): falls back to a
+; time-stamped name next to it. returns 0 when nothing could be written
+save_file(path, text, header := "")
+{
+    for p in [path, RegExReplace(path, "\.csv$", "_" A_Hour "-" A_Min "-" A_Sec ".csv")]
+    {
+        try
+        {
+            FileAppend (FileExist(p) ? "" : header) text, p
+            return 1
+        }
+    }
+    return 0
 }
 
 ; end the current dps phase and reset totals + gui fields.
@@ -1607,63 +1760,123 @@ end_dps_phase(dump_graph := false)
     global graph_samples, graph_linger_until, graph_visible, graphGui
     global current_boss, current_dps, elapsed_time, boss_max_hp
     global phase_peak_dps, phase_hp_start, phase_hp_end, phase_killed, phase_ttfd
-    global burst_hist, last_phase_summary, savePhaseHistory, manualDPSPhases
+    global burst_hist, last_phase_summary, savePhaseHistory, phase_manual
+    global kill_tick, kill_sure, phase_tail, phase_min_hp, phase_lump, last_damage_event_tick, showDPSGraph
+    was_critical := Critical("On")  ; closing the script must not cut a save in half
+    save_problem := ""
+    if (dps_phase_active && !dump_graph)
+    {
+        ; stopped while the bar is gone: only a kill if the last damage could
+        ; have finished the boss, otherwise it is most likely an open inventory
+        final_kill := kill_tick && A_TickCount - kill_tick >= (kill_sure ? 1000 : 30000)
+        if (final_kill)
+        {
+            ; the bar never came back: whatever hp was left is the final damage
+            phase_killed := 1
+            phase_hp_end := 0
+            if (phase_min_hp <= 500)
+                total_damage += phase_min_hp * boss_max_hp / 100
+            end_tick := phase_manual ? A_TickCount : kill_tick
+        }
+        else  ; auto phases idle until the frozen timeout: that is not dps time
+            end_tick := phase_manual ? 0 : last_damage_event_tick
+        ; F3 pressed while still shooting: add what the filter was holding back
+        if (!final_kill && phase_manual && phase_tail > 0)
+        {
+            total_damage += phase_tail * boss_max_hp / 100
+            phase_hp_end -= phase_tail
+            current_dps := elapsed_time > 0 ? Round(total_damage / elapsed_time, dmg_decimals()) : 0
+            burst_hist.Push([A_TickCount, total_damage, phase_hp_end, phase_lump])
+        }
+        if (end_tick > dps_start_time)
+        {
+            if (elapsed_time >= 1)
+                elapsed_time := Round(Max((end_tick - dps_start_time) / 1000, 1), 2)
+            current_dps := elapsed_time > 0 ? Round(total_damage / elapsed_time, dmg_decimals()) : 0
+        }
+        if (final_kill)
+        {
+            while (burst_hist.Length && burst_hist[burst_hist.Length][1] > end_tick)
+                burst_hist.Pop()
+            burst_hist.Push([end_tick, total_damage, 0, phase_lump])
+            while (graph_samples.Length && graph_samples[graph_samples.Length][1] > elapsed_time)
+                graph_samples.Pop()
+            if (showDPSGraph)
+                add_graph_sample()
+        }
+    }
+    kill_tick := 0
+    phase_tail := 0
     ; phase history: one row per naturally ended phase with real damage,
     ; written into the boss's session folder along with the graph png
     ; manual recordings are saved even when no damage was seen
-    if (dps_phase_active && !dump_graph && (total_damage > 0 || manualDPSPhases) && elapsed_time >= 1)
+    if (dps_phase_active && !dump_graph && (total_damage > 0 || phase_manual) && elapsed_time >= 1)
     {
-        b3 := Round(best_burst(3))
-        b5 := Round(best_burst(5))
-        b10 := Round(best_burst(10))
+        b3 := Round(best_burst(3), dmg_decimals())
+        b5 := Round(best_burst(5), dmg_decimals())
+        b10 := Round(best_burst(10), dmg_decimals())
         phases_left := (!phase_killed && total_damage > 0 && boss_max_hp > 0)
             ? Round(phase_hp_end / 100 * boss_max_hp / total_damage, 1) : 0
         attempt := 0
         beat_record := 0
         ; file outputs (row + png + best records) only when the user wants them;
         ; the F12 clipboard summary works either way
+        ; a failed write must never escape: it would kill the tracker loop
         if (savePhaseHistory)
         {
-            dir := session_dir()
-            csv_path := dir "\phases.csv"
-            attempt := 1
-            if FileExist(csv_path)
+            try
             {
-                Loop Read csv_path
-                    attempt := A_Index  ; header counts as the +1
-            }
-            if !FileExist(csv_path)
-                FileAppend "date,time,boss,attempt,duration_s,damage,avg_dps,peak_dps,best3s_dps,best5s_dps,best10s_dps,ttfd_s,hp_start,hp_end,killed,phases_left`r`n", csv_path
-            boss_field := StrReplace(current_boss, ",", ";")  ; keep the csv well-formed
-            FileAppend A_YYYY "-" A_MM "-" A_DD "," A_Hour ":" A_Min ":" A_Sec ","
-                . boss_field "," attempt "," elapsed_time "," Round(total_damage) "," current_dps ","
-                . Round(phase_peak_dps) "," b3 "," b5 "," b10 "," phase_ttfd ","
-                . Round(phase_hp_start, 2) "," Round(phase_hp_end, 2) ","
-                . phase_killed "," phases_left "`r`n", csv_path
-            save_graph_png(dir "\phase_" attempt "_" A_Hour "-" A_Min "-" A_Sec ".png")
-            ; full-resolution time series, ~10 rows/s: sampled by the tracker
-            ; loop itself (burst_hist), so it exists even with the graph off.
-            ; dps_1s is the trailing-1s dps, matching the graph's dps curve
-            if (burst_hist.Length >= 2)
-            {
-                ts := "time_s,total_damage,dps_1s,raw_hp_pct`r`n"
-                j := 1
-                for e in burst_hist
+                dir := session_dir()
+                csv_path := dir "\phases.csv"
+                attempt := 1
+                Loop Files dir "\phases*.csv"  ; incl. the locked-file fallbacks
                 {
-                    while (e[1] - burst_hist[j][1] > 1000)
-                        j += 1
-                    span := (e[1] - burst_hist[j][1]) / 1000
-                    dps1 := (span > 0) ? Round(((e[2] - e[4]) - (burst_hist[j][2] - burst_hist[j][4])) / span) : 0
-                    ts .= Round((e[1] - dps_start_time) / 1000, 2) "," Round(e[2]) "," dps1 "," Round(e[3], 3) "`r`n"
+                    try
+                    {
+                        Loop Read A_LoopFileFullPath
+                            if (A_Index > 1)
+                                attempt += 1
+                    }
                 }
-                FileAppend ts, dir "\phase_" attempt "_" A_Hour "-" A_Min "-" A_Sec "_data.csv"
+                header := "date,time,boss,attempt,duration_s,damage,avg_dps,peak_dps,best3s_dps,best5s_dps,best10s_dps,ttfd_s,hp_start,hp_end,killed,phases_left`r`n"
+                boss_field := StrReplace(current_boss, ",", ";")  ; keep the csv well-formed
+                row := A_YYYY "-" A_MM "-" A_DD "," A_Hour ":" A_Min ":" A_Sec ","
+                    . boss_field "," attempt "," elapsed_time "," Round(total_damage, dmg_decimals()) "," current_dps ","
+                    . Round(phase_peak_dps, dmg_decimals()) "," b3 "," b5 "," b10 "," phase_ttfd ","
+                    . Round(phase_hp_start, 2) "," Round(phase_hp_end, 2) ","
+                    . phase_killed "," phases_left "`r`n"
+                if !save_file(csv_path, row, header)
+                    save_problem := "phases.csv"
+                try save_graph_png(dir "\phase_" attempt "_" A_Hour "-" A_Min "-" A_Sec ".png")
+                ; full-resolution time series, ~10 rows/s: sampled by the tracker
+                ; loop itself (burst_hist), so it exists even with the graph off.
+                ; dps_1s is the trailing-1s dps, matching the graph's dps curve
+                if (burst_hist.Length >= 2)
+                {
+                    ts := "time_s,total_damage,dps_1s,raw_hp_pct`r`n"
+                    j := 1
+                    for e in burst_hist
+                    {
+                        while (e[1] - burst_hist[j][1] > 1000)
+                            j += 1
+                        span := (e[1] - burst_hist[j][1]) / 1000
+                        dps1 := (span > 0) ? Round(((e[2] - e[4]) - (burst_hist[j][2] - burst_hist[j][4])) / span, dmg_decimals()) : 0
+                        ts .= Round((e[1] - dps_start_time) / 1000, 2) "," Round(e[2], dmg_decimals()) "," dps1 "," Round(e[3], 3) "`r`n"
+                    }
+                    if !save_file(dir "\phase_" attempt "_" A_Hour "-" A_Min "-" A_Sec "_data.csv", ts)
+                        save_problem := "the phase data"
+                }
+                try beat_record := update_best_record()
+                catch
+                    save_problem := save_problem ? save_problem : "best_records.csv"
             }
-            beat_record := update_best_record()
+            catch as err
+                save_problem := "the phase (" err.Message ")"
         }
         last_phase_summary := current_boss (attempt ? " #" attempt : "") " - " elapsed_time "s, "
-            . FormatWithCommas(Round(total_damage)) " dmg, "
+            . FormatWithCommas(Round(total_damage, dmg_decimals())) " dmg, "
             . FormatWithCommas(current_dps) " avg dps, "
-            . FormatWithCommas(Round(phase_peak_dps)) " peak dps ("
+            . FormatWithCommas(Round(phase_peak_dps, dmg_decimals())) " peak dps ("
             . Round(phase_hp_start, 1) "% -> " Round(phase_hp_end, 1) "%)"
             . " | best 5s: " FormatWithCommas(b5) " dps"
             . (phase_killed ? " | KILL" : phases_left ? " | ~" phases_left " phases left" : "")
@@ -1673,9 +1886,15 @@ end_dps_phase(dump_graph := false)
             ToolTip "NEW BEST PHASE for " current_boss "!`n" last_phase_summary, 100, 100
             SetTimer(clear_tooltip, -3500)
         }
+        if (save_problem)
+        {
+            ToolTip "Could not save " save_problem "`nIs it open in another program?", 100, 100
+            SetTimer(clear_tooltip, -5000)
+        }
     }
     phase_killed := 0
     dps_phase_active := false
+    phase_manual := false
     total_damage := 0
     highest_dps := 0
     if (dump_graph)
@@ -1698,6 +1917,7 @@ end_dps_phase(dump_graph := false)
     if (estimateTimeToKill)
         gset("TimeToKill", 0)
     set_tracker_state("locked")  ; still tracking the boss, just no phase
+    Critical(was_critical)
 }
 
 ; functions for getting every possible color the bosses healthbar could be
@@ -1745,18 +1965,35 @@ end_dps_phase(dump_graph := false)
 calculateDPS(bossName)
 {
     global dps_start_time, last_boss_hp_percent, time_of_last_damage, boss_max_hp
-    global total_damage := 0
-    global highest_dps := 0
+    global total_damage, highest_dps
     global stop_loop, change_phase, dps_phase_active, elapsed_time, time_to_kill, percent_dealt, current_dps
     global boss_health_pool, boss_final_stand, healthbar_location, currently_shown
-    global manualDPSPhases, showDamageDealt, showDamageDuration, estimateTimeToKill
+    global manualDPSPhases, phase_manual, showDamageDealt, showDamageDuration, estimateTimeToKill
     global includeDPSCalculations, includeEstimatedBossHealth, decimalPlacesHealthPercentage
     global includeBurstAndSustainedSpecifiers, DPSatCrosshair
     global tracking_active, current_boss, switch_to_boss
     global dpsWindowSeconds, dps_effective_window, phase_peak_dps, phase_hp_start, phase_hp_end, phase_killed
     global phase_ttfd, burst_hist, graph_samples, showDPSGraph, phase_lump
+    global phase_min_hp, phase_total_baseline, phase_banked, kill_tick, kill_sure, phase_tail, last_damage_event_tick
+    global boss_pinned, measuring, calibrating
 
+    ; a tracker starting now would freeze a running measurement / calibration
+    ; (try again later, so a boss picked meanwhile isn't forgotten)
+    if (measuring || calibrating)
+    {
+        SetTimer(calculateDPS.Bind(bossName), -500)
+        return
+    }
+    ; never two trackers: a second one runs on top of the first, which is then
+    ; suspended and can't exit. let the running one retarget itself
+    if (tracking_active)
+    {
+        switch_to_boss := bossName
+        return
+    }
     tracking_active := true
+    total_damage := 0
+    highest_dps := 0
     current_boss := bossName
     switch_to_boss := ""
     stop_loop := 0
@@ -1793,6 +2030,19 @@ calculateDPS(bossName)
     bar_jump_tick := 0   ; when that reading last jumped like only a menu does
     name_ok_tick := 0    ; when the boss name last vouched for a held jump
     name_retry_tick := 0 ; no name ocr before this
+    kill_hp := 0         ; believed hp when it vanished
+    kill_seen_since := 0 ; a bar is visible again while a kill is undecided
+    refill_tick := 0     ; manual mode: when the bar last refilled
+    unverified_from := 0 ; hp before a big drop accepted without the boss name
+    unverified_to := 0   ; ...and after it
+    rise_tick := 0       ; manual mode: last step of a climbing bar
+    rise_low := 0        ; hp that climb started from
+    kill_back := ""      ; name read under the bar that came back after a kill
+    above_since := 0     ; since when the bar reads higher than the believed minimum
+    above_low := 0       ; lowest reading since then
+    pending_first := 0   ; when a not-yet-confirmed drop was first seen
+    need_name := false   ; trust no bar until its name was read (after a kill)
+    need_name_since := 0
     good_rise_since := 0 ; when a suspicious (>2%) last_good_hp rise was first seen
 
     boss_max_hp := boss_health_pool.Get(bossName, 0)
@@ -1824,12 +2074,12 @@ calculateDPS(bossName)
                 switch_to_boss := ""
                 if (newBoss != bossName)
                 {
+                    end_dps_phase()  ; first: it saves under current_boss
                     bossName := newBoss
                     current_boss := bossName
                     boss_max_hp := boss_health_pool.Get(bossName, 0)
                     final_stand := boss_final_stand.Get(bossName, 0)
                     is_default := (bossName == "default with final stand" || bossName == "default") ? 1 : 0
-                    end_dps_phase()
                     current_dps := 0
                     last_boss_hp_percent := -1
                     last_fast_hp := -1
@@ -1840,11 +2090,18 @@ calculateDPS(bossName)
                     phase_min_hp := 999
                     phase_total_baseline := 999
                     quarantine_active := false
+                    need_name := false
                     hp_hist := []
                     env_hist := []
                     bar_seen_tick := A_TickCount
                     ToolTip "Now tracking: " bossName, 100, 100
                     SetTimer(clear_tooltip, -1500)
+                }
+                else
+                {
+                    ; same boss picked again: only pick up boss file edits
+                    boss_max_hp := boss_health_pool.Get(bossName, 0)
+                    final_stand := boss_final_stand.Get(bossName, 0)
                 }
             }
 
@@ -1853,6 +2110,28 @@ calculateDPS(bossName)
             raw_hp := bossHealthPercentage(pBitmap, final_stand)
             seen_hp := raw_hp  ; unfiltered, 0 while the bar is hidden (raw_hp_pct csv column)
 
+            ; a kill was just recorded: people open the inventory now, and its
+            ; false bar must not become the hp the next phase is measured from
+            if (need_name)
+            {
+                if (raw_hp <= 0)
+                    need_name_since := 0
+                else if (!need_name_since)
+                    need_name_since := A_TickCount
+                else if (A_TickCount >= name_retry_tick)
+                {
+                    if (A_TickCount - need_name_since > (name_unreadable() ? 4000 : 15000) || ocr_detect_name() != "")
+                        need_name := false
+                    else
+                        name_retry_tick := A_TickCount + 500
+                }
+                if (change_phase)  ; F3 never waits
+                    need_name := false
+                Gdip_DisposeImage(pBitmap)
+                Sleep 30
+                continue
+            }
+
             ; inventory/menu handling: the bar vanishing entirely while the boss still
             ; had health means it's hidden, not dead - hold the last reading and keep
             ; the phase timer alive; when the bar returns, flush the filters so the
@@ -1860,13 +2139,11 @@ calculateDPS(bossName)
             ; kill vs menu: the bar vanishing moments after damage with the
             ; boss nearly dead is a kill - count the final sliver to zero and
             ; close the phase out. mega-burns can empty the whole bar in 1-2s;
-            ; without this the death would either be held as a "hidden" bar or
-            ; leave the phase running until the frozen timeout
+            ; without this the death would only be held as a "hidden" bar
             ; the low reading must be ESTABLISHED: fresh out of a quarantine
             ; accept / menu return it could be a false bar, not a death
             ; an opening inventory flashes low false readings too, but those jump
-            ; around while a dying bar only sinks: no kill right after a jump.
-            ; (manual phases skip this: only F3 ends them)
+            ; around while a dying bar only sinks: no kill right after a jump
             if (seen_hp > 0)
             {
                 if (prev_seen_hp > 0 && seen_hp > prev_seen_hp + 10)
@@ -1876,42 +2153,105 @@ calculateDPS(bossName)
                     bar_jump_tick := Max(bar_jump_tick, A_TickCount - 1000)
                 prev_seen_hp := seen_hp
             }
-            if (raw_hp <= 0 && dps_phase_active && !manualDPSPhases && !bar_hidden
+            if (raw_hp <= 0 && dps_phase_active && !kill_tick && !bar_hidden
                 && last_good_hp > 0 && last_good_hp <= 10
                 && (!bar_jump_tick || A_TickCount - bar_jump_tick > 1500)
                 && (A_TickCount - last_unhide_tick) > 1500
-                && (A_TickCount - time_of_last_damage) < 1500)
+                && (last_good_hp <= 3 || (A_TickCount - time_of_last_damage) < 1500))
             {
-                kill_baseline := (phase_total_baseline <= 500) ? phase_total_baseline : last_good_hp
-                total_damage := Max(kill_baseline * boss_max_hp / 100, total_damage)
-                elapsed_time := Round((A_TickCount - dps_start_time) / 1000, 2)
-                if (elapsed_time > 0)
-                    current_dps := Round(total_damage / elapsed_time, is_default ? 3 : 0)
-                highest_dps := Max(highest_dps, current_dps)
-                gset("PercentHealth", Round(0, decimalPlacesHealthPercentage) "%")
-                if (showDPSGraph)
-                    graph_samples.Push([elapsed_time, current_dps, total_damage, phase_lump])
-                phase_killed := 1
-                phase_hp_end := 0
-                end_dps_phase()  ; graph lingers with the final curve; records the phase
-                bar_seen_tick := A_TickCount
-                last_good_hp := -1
-                last_boss_hp_percent := -1
-                last_fast_hp := -1
-                bar_hidden := false
-                pending_baseline := -1
-                phase_start_baseline := 999
-                phase_min_hp := 999
-                phase_total_baseline := 999
-                hp_hist := []
-                env_hist := []
-                Gdip_DisposeImage(pBitmap)
-                Sleep 30
-                continue
+                kill_tick := A_TickCount
+                kill_seen_since := 0
+                kill_back := ""
+                kill_hp := last_boss_hp_percent
+                ; did the last 2s take off at least as much as was left? if not,
+                ; an inventory or a wipe is as likely as a kill
+                recent_hp := last_good_hp
+                for e in burst_hist
+                    if (A_TickCount - e[1] <= 2000)
+                        recent_hp := Max(recent_hp, e[3])
+                kill_sure := last_good_hp <= 3 || recent_hp - last_good_hp >= last_good_hp
+            }
+            ; an inventory opened at low hp looks exactly like that kill. the
+            ; difference shows later: a menu gives the same bar back, a kill
+            ; doesn't. until then the bar counts as hidden; end_dps_phase turns
+            ; a kill that is still open into the final damage
+            if (kill_tick && dps_phase_active)
+            {
+                same_bar := raw_hp > 0 && raw_hp <= kill_hp + 2
+                kill_done := !phase_manual && !same_bar
+                    && A_TickCount - kill_tick >= (kill_sure ? phaseEndFrozenSeconds : Max(phaseEndFrozenSeconds, 30)) * 1000
+                if (kill_done)
+                    kill_sure := true
+                if (!same_bar)
+                    time_of_last_damage := A_TickCount  ; undecided: keep the phase open
+                if (raw_hp <= 0)
+                    kill_seen_since := 0, kill_back := ""
+                else if (!kill_seen_since)
+                    kill_seen_since := A_TickCount
+                else if (!kill_done)
+                {
+                    seen_ms := A_TickCount - kill_seen_since
+                    if (same_bar && (change_phase || seen_ms > 4000))
+                        kill_tick := 0  ; it's back, even if the name is covered
+                    else if (kill_back = "")
+                    {
+                        if (!same_bar && name_unreadable())
+                            kill_back := seen_ms > 4000 ? "?" : ""
+                        else if (seen_ms > 300 && A_TickCount >= name_retry_tick)
+                        {
+                            kill_back := ocr_detect_name()
+                            if (kill_back = "")
+                                name_retry_tick := A_TickCount + 1000  ; a menu's false bar
+                            else  ; judge frames taken after the name was seen only
+                                kill_seen_since := A_TickCount
+                        }
+                    }
+                    else if (seen_ms > 300)
+                    {
+                        ; same bar: it was a menu. a fuller one: the next boss or
+                        ; stage after a kill, or this boss again after a wipe
+                        if (!same_bar && (kill_sure || (kill_back != "?" && kill_back != current_boss)))
+                        {
+                            kill_sure := true
+                            if (phase_manual)
+                            {
+                                ; count the rest of the dead boss, record on
+                                if (phase_total_baseline <= 500)
+                                    phase_banked += phase_total_baseline * boss_max_hp / 100
+                                phase_total_baseline := kill_hp
+                                phase_min_hp := kill_hp
+                                phase_killed := 1
+                            }
+                        }
+                        kill_done := !phase_manual && !same_bar
+                        if (!kill_done || !kill_sure)
+                            kill_tick := 0
+                    }
+                }
+                if (kill_done)
+                {
+                    end_dps_phase()  ; graph lingers with the final curve; records the phase
+                    need_name := kill_back = ""
+                    need_name_since := 0
+                    bar_seen_tick := A_TickCount
+                    last_good_hp := -1
+                    last_boss_hp_percent := -1
+                    last_fast_hp := -1
+                    bar_hidden := false
+                    pending_baseline := -1
+                    phase_start_baseline := 999
+                    phase_min_hp := 999
+                    phase_total_baseline := 999
+                    hp_hist := []
+                    env_hist := []
+                    Gdip_DisposeImage(pBitmap)
+                    Sleep 30
+                    continue
+                }
             }
             ; hold the last FILTERED value: menu transition frames can drag
             ; last_good_hp down to a false sliver right before the hide
-            if (raw_hp <= 0 && last_boss_hp_percent > 3)
+            if (raw_hp <= 0 && last_boss_hp_percent > 0)
             {
                 if (!bar_hidden)
                     hidden_since := A_TickCount
@@ -1924,7 +2264,7 @@ calculateDPS(bossName)
                     ; a short blackout is a menu - keep the phase alive. but a
                     ; bar gone longer than the frozen timeout means the activity
                     ; ended, so the 8s rule applies to hidden bars too
-                    if (manualDPSPhases || (A_TickCount - hidden_since) < phaseEndFrozenSeconds * 1000)
+                    if (phase_manual || kill_tick || (A_TickCount - hidden_since) < phaseEndFrozenSeconds * 1000)
                         time_of_last_damage := A_TickCount
                     else
                         end_dps_phase()
@@ -1984,7 +2324,12 @@ calculateDPS(bossName)
             ; median window but act on nothing
             if (unhide_warmup > 0)
             {
-                unhide_warmup -= 1
+                ; a boss coming back fills its bar from empty in ~1s: keep
+                ; waiting while it grows, a half-filled bar is not damage
+                if (hp_hist.Length >= 2 && hp_hist[-1] > hp_hist[-2] + 0.5 && A_TickCount - last_unhide_tick < 2000)
+                    unhide_warmup := 5
+                else
+                    unhide_warmup -= 1
                 Gdip_DisposeImage(pBitmap)
                 Sleep 30
                 continue
@@ -2013,19 +2358,23 @@ calculateDPS(bossName)
             ; mega-burn, but the boss name does: it stays on screen for real
             ; damage and is gone in menus. flat collapses wait out the confirm
             ; window first; sinking ones and menu-return catch-ups ask right away.
-            ; manual mode holds impossible rises too (auto needs them for wipes)
+            ; impossible rises are held too: a false bar fuller than the real one
+            ; would hand back its damage and then count it again as a burst
             if (last_boss_hp_percent >= 0)
             {
                 hp_drop := last_boss_hp_percent - boss_hp_percent
                 if (bar_hidden)
                     boss_hp_percent := last_boss_hp_percent
-                else if (hp_drop > maxInstantDropPercent || (manualDPSPhases && hp_drop < -2 && last_boss_hp_percent > 0))
+                else if (hp_drop > maxInstantDropPercent || (hp_drop < -2 && last_boss_hp_percent > 0))
                 {
                     if (name_ok_tick && A_TickCount - name_ok_tick <= 1000)
                     {
                         ; still there on frames taken after the name was seen: real.
                         ; timed like a hidden-bar catch-up so dps stays sane
                         quarantine_active := false
+                        ; a rise is no catch-up, and must not mute the wipe check
+                        if (hp_drop > 0)
+                        {
                         ; (a hold that began at a menu return keeps the menu's start)
                         chunk := quarantine_since - last_unhide_tick > 1500
                         if (chunk)
@@ -2036,6 +2385,7 @@ calculateDPS(bossName)
                         ; burst, not menu catch-up: it belongs in the peak dps
                         if (chunk && last_hidden_ms <= bigDropConfirmSeconds * 1000 + 500)
                             last_hidden_ms := 0
+                        }
                     }
                     else
                     {
@@ -2047,15 +2397,26 @@ calculateDPS(bossName)
                         }
                         keeps_sinking := boss_hp_percent < quarantine_low - 0.5
                         quarantine_low := Min(quarantine_low, boss_hp_percent)
-                        menu_return := hp_drop <= 40 && A_TickCount - last_unhide_tick <= 800
-                        if ((keeps_sinking || menu_return || A_TickCount - quarantine_since >= bigDropConfirmSeconds * 1000)
+                        ; an auto phase must not time out while a big drop waits
+                        ; for the name: that would throw the damage away
+                        wait_for_name := dps_phase_active && !phase_manual && hp_drop > 0 && !name_unreadable()
+                        if (wait_for_name && A_TickCount - quarantine_since < 30000)
+                            time_of_last_damage := A_TickCount
+                        menu_return := hp_drop > 0 && hp_drop <= 40 && A_TickCount - last_unhide_tick <= 800
+                        if ((keeps_sinking || menu_return || (hp_drop < 0 && !dps_phase_active) || A_TickCount - quarantine_since >= bigDropConfirmSeconds * 1000)
                             && A_TickCount >= name_retry_tick)
                         {
                             ; a name ocr can't read must not hold the hp forever:
                             ; give up once the bar stayed visible long enough
                             visible_ms := A_TickCount - Max(last_unhide_tick, quarantine_since)
-                            if (visible_ms > (is_default ? 4000 : 15000) || ocr_detect_name() != "")
+                            timed_out := visible_ms > (name_unreadable() ? 4000 : wait_for_name ? 45000 : 15000)
+                            if (timed_out || ocr_detect_name() != "")
                             {
+                                if (timed_out && hp_drop > 0)
+                                {
+                                    unverified_from := unverified_from ? unverified_from : last_boss_hp_percent
+                                    unverified_to := boss_hp_percent
+                                }
                                 ; this reading may predate the name (menu just
                                 ; closing), so judge fresh frames only
                                 name_ok_tick := A_TickCount
@@ -2087,7 +2448,7 @@ calculateDPS(bossName)
             ; pre-envelope fast_hp so the phase (and graph) starts ~1s sooner;
             ; a phantom start from a short occlusion dip recovers and dumps
             ; itself via the full-recovery check further down
-            if (!dps_phase_active && !manualDPSPhases && last_fast_hp >= 0
+            if (!dps_phase_active && !manualDPSPhases && !change_phase && last_fast_hp >= 0
                 && !bar_hidden && !quarantine_active)
             {
                 ; the 0.001 tolerance matters: median3/envelope arithmetic
@@ -2100,6 +2461,7 @@ calculateDPS(bossName)
                 {
                     pending_baseline := last_fast_hp
                     pending_drop_tick := A_TickCount
+                    pending_first := A_TickCount
                 }
                 else if (pending_baseline >= 0 && fast_hp >= pending_baseline)
                     pending_baseline := -1  ; recovered, it was noise
@@ -2124,7 +2486,10 @@ calculateDPS(bossName)
                 ; quarantine can) - don't start a phase on it; restart the
                 ; confirm window so the ocr re-checks in another 0.5s.
                 ; mega-burns keep their name on screen, so they pass
-                if (pending_confirmed && pending_drop > maxInstantDropPercent && ocr_detect_name() = "")
+                ; (a name ocr can't read: a bar that stays for 4s will do)
+                if (pending_confirmed && pending_drop > maxInstantDropPercent
+                    && !(name_unreadable() && A_TickCount - Max(pending_first, last_unhide_tick < pending_first ? 0 : hidden_since) > 4000)
+                    && ocr_detect_name() = "")
                 {
                     pending_confirmed := false
                     pending_drop_tick := A_TickCount
@@ -2135,12 +2500,13 @@ calculateDPS(bossName)
                     ; seed the damage dealt up to the previous tick (this tick's delta
                     ; is added by the normal accumulation below)
                     dps_phase_active := true
-                    dps_start_time := pending_drop_tick
+                    phase_manual := false
+                    dps_start_time := pending_first
                     ; a drop right after the bar came back from a menu (or out of
                     ; quarantine) is damage spread across that whole stretch -
                     ; time it accordingly or the dps / time to kill / peak explode
-                    if (hidden_since && last_unhide_tick && (pending_drop_tick - last_unhide_tick) < 1000)
-                        dps_start_time := hidden_since
+                    if (hidden_since && last_unhide_tick && (pending_first - last_unhide_tick) < 1000)
+                        dps_start_time := Min(hidden_since, pending_first)
                     elapsed_time := 0  ; so the graph sampler can't grab the old phase's clock
                     time_of_last_damage := A_TickCount
                     ; the total is recomputed from this baseline every tick, so
@@ -2160,6 +2526,8 @@ calculateDPS(bossName)
                     peak_hist := []
                     burst_hist := []
                     phase_lump := 0
+                    phase_banked := 0
+                    kill_tick := 0
                     last_damage_event_tick := 0
                     damage_gap_s := 0
                     dps_effective_window := Max(dpsWindowSeconds, 0.2)
@@ -2169,10 +2537,14 @@ calculateDPS(bossName)
                 }
             }
             ; manual phase start stays immediate (baseline check disabled for it)
+            ; F3 during an automatic phase: save that one and take over
+            if (change_phase && dps_phase_active && !phase_manual)
+                end_dps_phase()
             if (change_phase && !dps_phase_active)
             {
                 change_phase := 0
                 dps_phase_active := true
+                phase_manual := true
                 dps_start_time := A_TickCount
                 elapsed_time := 0
                 time_of_last_damage := A_TickCount
@@ -2185,6 +2557,11 @@ calculateDPS(bossName)
                 peak_hist := []
                 burst_hist := []
                 phase_lump := 0
+                phase_banked := 0
+                kill_tick := 0
+                refill_tick := 0
+                rise_tick := 0
+                unverified_from := 0
                 last_damage_event_tick := 0
                 damage_gap_s := 0
                 dps_effective_window := Max(dpsWindowSeconds, 0.2)
@@ -2211,10 +2588,68 @@ calculateDPS(bossName)
                     if (phase_total_baseline > 500 || phase_total_baseline <= 0)
                         phase_total_baseline := boss_hp_percent
                 }
+                ; a manual recording runs on through a wipe or refill: bank the
+                ; damage so far and measure on from the new hp. (the bar can
+                ; refill in stages, and a drop nobody vouched for rolls back)
+                if (phase_manual)
+                {
+                    ; a bar that climbs step by step is one refill: measure it
+                    ; from where the climb began
+                    climbing := boss_hp_percent > phase_min_hp + 2
+                    if (climbing)
+                    {
+                        if (!rise_tick || A_TickCount - rise_tick > 5000)
+                            rise_low := phase_min_hp
+                        rise_tick := A_TickCount
+                    }
+                    low := (rise_tick && A_TickCount - rise_tick <= 5000) ? Min(rise_low, phase_min_hp) : phase_min_hp
+                    rise := boss_hp_percent - low
+                    ; back to where an unconfirmed drop started, with no further
+                    ; damage in between: that drop was never real
+                    if (climbing && unverified_from && boss_hp_percent <= unverified_from + 2 && low > unverified_to - 2)
+                    {
+                        unverified_from := 0
+                        rise_tick := 0
+                    }
+                    else if (rise > maxInstantDropPercent || boss_hp_percent > phase_total_baseline + 2
+                        || (rise > 2 && boss_hp_percent >= 99.5 && A_TickCount - last_damage_event_tick > 5000)
+                        || (refill_tick && A_TickCount - refill_tick < 3000 && boss_hp_percent > phase_total_baseline))
+                    {
+                        phase_banked += Max((phase_total_baseline - low) * boss_max_hp / 100, 0)
+                        ; damage the climb had taken back is not a new burst
+                        if (phase_banked > total_damage)
+                        {
+                            phase_lump += phase_banked - total_damage
+                            total_damage := phase_banked
+                            peak_hist := []
+                        }
+                        phase_total_baseline := boss_hp_percent
+                        phase_min_hp := boss_hp_percent
+                        refill_tick := A_TickCount
+                        rise_tick := 0
+                        unverified_from := 0
+                    }
+                }
                 if (boss_hp_percent < phase_min_hp || boss_hp_percent > phase_min_hp + 2)
                     phase_min_hp := boss_hp_percent
+                ; something covering the bar for over a second reads as up to 2%
+                ; damage. once the bar never went that low again for 3s, it
+                ; wasn't real
+                if (!bar_hidden && !quarantine_active && fast_hp > phase_min_hp + 0.05)
+                {
+                    above_low := above_since ? Min(above_low, fast_hp) : fast_hp
+                    if (!above_since)
+                        above_since := A_TickCount
+                    else if (A_TickCount - above_since >= 3000)
+                    {
+                        phase_min_hp := above_low
+                        above_since := 0
+                    }
+                }
+                else
+                    above_since := 0
                 damage_before := total_damage
-                total_damage := Max((phase_total_baseline - phase_min_hp) * boss_max_hp / 100, 0)
+                total_damage := phase_banked + Max((phase_total_baseline - phase_min_hp) * boss_max_hp / 100, 0)
 
                 ; only COUNTED damage keeps the phase alive - a glow wobbling
                 ; the reading up and down must not defer the frozen timeout
@@ -2246,7 +2681,7 @@ calculateDPS(bossName)
                     ; graph of samples under normal trickle damage
                     ; the samples themselves stay (they are the csv and the
                     ; graph): the lump is only subtracted from the dps stats
-                    if (!manualDPSPhases && last_unhide_tick && last_hidden_ms > 1000
+                    if (!phase_manual && last_unhide_tick && last_hidden_ms > 1000
                         && A_TickCount - last_unhide_tick < 1500)
                     {
                         peak_hist := []
@@ -2261,8 +2696,21 @@ calculateDPS(bossName)
                     peak_hist.RemoveAt(1)
                 peak_span := (A_TickCount - peak_hist[1][1]) / 1000
                 phase_peak_dps := Max(phase_peak_dps, (total_damage - peak_hist[1][2]) / Max(peak_span, dps_effective_window))
-                phase_hp_start := phase_total_baseline
+                if (!phase_banked)
+                    phase_hp_start := phase_total_baseline
                 phase_hp_end := boss_hp_percent
+                ; what F3 would miss if pressed now. a dip shorter than 0.3s
+                ; doesn't count, and big drops still need their name check
+                phase_tail := 0
+                if (!bar_hidden && !quarantine_active)
+                {
+                    tail_hp := 0
+                    for entry in env_hist
+                        if (A_TickCount - entry[1] <= 300)
+                            tail_hp := Max(tail_hp, entry[2])
+                    if (tail_hp > 0 && phase_min_hp - tail_hp <= maxInstantDropPercent)
+                        phase_tail := Max(phase_min_hp - tail_hp, 0)
+                }
                 ; burst-window samples for the 3s/5s/10s stats, ~10 per second
                 if (!burst_hist.Length || A_TickCount - burst_hist[burst_hist.Length][1] >= 100)
                     burst_hist.Push([A_TickCount, total_damage, seen_hp, phase_lump])
@@ -2304,7 +2752,7 @@ calculateDPS(bossName)
             ; this check for the whole swap burst). a real wipe keeps the full
             ; bar on screen for many seconds, so the dump still lands, ~1s later
             ; (manual phases skip both dumps: only F3 ends them)
-            if (dps_phase_active && !manualDPSPhases && boss_hp_percent >= 99.5 && !bar_hidden
+            if (dps_phase_active && !phase_manual && boss_hp_percent >= 99.5 && !bar_hidden
                 && (A_TickCount - last_unhide_tick) > 1000
                 && (wipe_since || (last_boss_hp_percent >= 0 && boss_hp_percent > last_boss_hp_percent + 0.001)))
             {
@@ -2336,7 +2784,7 @@ calculateDPS(bossName)
             ; whenever the bar hides, so 4-5 swaps in a few seconds can never
             ; accumulate a confirmation; a real artifact recovery holds flat
             ; on screen and still dumps, just ~1s later
-            if (dps_phase_active && !manualDPSPhases && phase_start_baseline <= 500
+            if (dps_phase_active && !phase_manual && phase_start_baseline <= 500
                 && fast_hp >= phase_start_baseline - 0.01
                 && !bar_hidden && !quarantine_active
                 && (A_TickCount - last_unhide_tick) > 1000)
@@ -2355,10 +2803,12 @@ calculateDPS(bossName)
                 recover_since := 0
 
             ; if the bar has been frozen for too long end the dps phase
-            if (((A_TickCount - time_of_last_damage) >= phaseEndFrozenSeconds * 1000 && !manualDPSPhases) || (change_phase && dps_phase_active))
+            if (dps_phase_active && (phase_manual ? change_phase : A_TickCount - time_of_last_damage >= phaseEndFrozenSeconds * 1000))
             {
-                change_phase := 0
+                if (phase_manual)
+                    change_phase := 0
                 end_dps_phase()
+                pending_baseline := -1
             }
 
             ; update the gui
@@ -2400,13 +2850,26 @@ calculateDPS(bossName)
             Sleep 30
         }
         Else
+        {
+            ; F3 has to stop a recording even without focus: after a game
+            ; crash destiny never becomes the active window again
+            if (change_phase && dps_phase_active)
+            {
+                change_phase := 0
+                end_dps_phase()
+            }
             Sleep 100
+        }
     }
+    ; stopped mid-phase: save it, a phase left active also blocks detection
+    if (dps_phase_active)
+        end_dps_phase()
     gset("HighestDPS", "")
     gset("AverageDPS", "")
     gset("PercentHealth", "")
     gset("TotalHealth", "")
     stop_loop := 0
+    boss_pinned := false
     tracking_active := false
     current_boss := ""
     set_tracker_state("idle")
@@ -2434,18 +2897,13 @@ FormatWithCommas(number)
 
 ButtonOK(*)
 {
-    global settingsGui, stop_loop, tracking_active
+    global settingsGui, boss_pinned, name_seen
     saved := settingsGui.Submit()
-    ; make sure a previous tracker loop has fully exited before starting a
-    ; new one - two concurrent loops corrupt each other's shared globals
-    if (tracking_active)
-    {
-        stop_loop := 1
-        deadline := A_TickCount + 2000
-        while (tracking_active && A_TickCount < deadline)
-            Sleep 50
-    }
-    calculateDPS(saved.BossName)
+    if (saved.BossName = "")
+        return
+    boss_pinned := true
+    name_seen := false
+    SetTimer(calculateDPS.Bind(saved.BossName), -1)  ; host the loop in its own thread
 }
 
 ButtonMeasure(*)
@@ -2467,8 +2925,9 @@ ButtonMeasure(*)
 ; estimate max hp = damage_per_hit / average chunk fraction
 measure_boss_hp(damage_per_hit, boss_name := "")
 {
-    global healthbar_location, stop_loop, boss_health_pool, boss_final_stand, boss_nobar, boss_variant
+    global healthbar_location, stop_loop, boss_health_pool, boss_final_stand, boss_nobar, boss_variant, measuring
 
+    measuring := 1
     stop_loop := 0
     chunks := []
     hist := []
@@ -2477,7 +2936,7 @@ measure_boss_hp(damage_per_hit, boss_name := "")
     prev_stable := -1
     started := A_TickCount
     ToolTip "Measuring - land single spaced hits with the known weapon.`n"
-        . "Ends after 12 hits or 60s (F2 finishes early).", 100, 100
+        . "Ends after 12 hits or 60s (" settingsGUIHotkey " finishes early).", 100, 100
 
     while (A_TickCount - started < 60000 && chunks.Length < 12 && !stop_loop)
     {
@@ -2519,6 +2978,7 @@ measure_boss_hp(damage_per_hit, boss_name := "")
         Sleep 30
     }
     stop_loop := 0
+    measuring := 0
     ToolTip
 
     if (chunks.Length < 2)
@@ -2579,8 +3039,9 @@ measure_boss_hp(damage_per_hit, boss_name := "")
 
 ShowSettingsGUI(*)
 {
-    global stop_loop, boss_list, boss_health_pool, settingsGui
-    stop_loop := 1
+    global stop_loop, boss_list, boss_health_pool, settingsGui, measuring
+    if (measuring)
+        stop_loop := 1  ; finishes a running measurement early
     load_boss_data()  ; pick up any edits to the boss file
     ddl_items := []
     for key, _ in boss_health_pool
@@ -2597,9 +3058,7 @@ ShowSettingsGUI(*)
 
 manualDPSPhase(*)
 {
-    global change_phase, manualDPSPhases, tracking_active
-    if (!manualDPSPhases)
-        return
+    global change_phase, tracking_active
     change_phase := 1
     ; nothing locked yet: detect now, the tracker then starts the phase on its
     ; first tick. on a timer because the tracker loop would otherwise occupy
@@ -2616,9 +3075,13 @@ manualDPSPhase(*)
 ; the name is bright text over an arbitrary background, so binarizing at a
 ; high luminosity threshold usually erases the background entirely; no single
 ; threshold fits every scene, so we try a chain and keep the first match
+; no point waiting for a name that ocr can't deliver (localized client, unlisted
+; boss): that's any %-mode boss, or a hand-picked one it never managed to read
+name_unreadable() => InStr(current_boss, "default") = 1 || (boss_pinned && !name_seen)
+
 ocr_detect_name()
 {
-    global bossname_location
+    global bossname_location, name_seen
     coords := StrSplit(bossname_location, "|")
     x := coords[1]+0, y := coords[2]+0, w := coords[3]+0, h := coords[4]+0
     static passes := [
@@ -2635,14 +3098,17 @@ ocr_detect_name()
         last_text := Trim(ocr_result.Text, " `n`r")
         match := match_boss_name(normalize_name(ocr_result.Text))
         if (match != "")
+        {
+            name_seen := true
             return match
+        }
     }
     return ""
 }
 
 detect_boss(*)
 {
-    global switch_to_boss, tracking_active, change_phase
+    global switch_to_boss, tracking_active, change_phase, boss_pinned
     match := ""
     loop 5  ; a few frames apart - the name may be momentarily obscured
     {
@@ -2661,10 +3127,11 @@ detect_boss(*)
     }
     ToolTip "Detected boss: " match, 100, 100
     SetTimer(clear_tooltip, -1500)
+    boss_pinned := false
     if (tracking_active)
         switch_to_boss := match  ; running tracker retargets on its next tick
     else
-        calculateDPS(match)
+        SetTimer(calculateDPS.Bind(match), -1)  ; not here: it would block this hotkey for good
 }
 
 ; background detection: when a bar is on screen, no damage phase is running and
@@ -2674,7 +3141,7 @@ auto_detect_tick()
     global autoDetectBoss, dps_phase_active, currently_shown, tracking_active
     global current_boss, switch_to_boss, healthbar_location, stop_loop
     static nobar_since := 0, noname_since := 0
-    if (!autoDetectBoss || dps_phase_active || !currently_shown)
+    if (!autoDetectBoss || dps_phase_active || !currently_shown || measuring || calibrating)
     {
         nobar_since := 0
         noname_since := 0
@@ -2713,7 +3180,7 @@ auto_detect_tick()
             else
             {
                 nobar_since := 0
-                if (!noname_since)
+                if (!noname_since || boss_pinned)  ; a hand-picked boss may have no readable name
                     noname_since := A_TickCount
                 if (A_TickCount - noname_since >= 300000)
                 {
@@ -2735,7 +3202,7 @@ auto_detect_tick()
     noname_since := 0
     if (tracking_active)
     {
-        if (match != current_boss)
+        if (match != current_boss && !boss_pinned)
             switch_to_boss := match
     }
     else
@@ -2774,7 +3241,7 @@ match_boss_name(ocr_text)
             continue
         display_name := RegExReplace(key, " \[(Pantheon|Epic)\]$", "")
         norm := normalize_name(display_name)
-        if (StrLen(norm) < 4)
+        if (StrLen(norm) < (RegExMatch(norm, "[^\x00-\x7F]") ? 2 : 4))  ; cjk names are short
             continue
         ; full containment either way; a partial ocr read may be contained in
         ; the name (needs some length to be trusted)
@@ -2812,7 +3279,7 @@ normalize_name(s)
     for k, v in accents
         s := StrReplace(s, k, v)
     s := RegExReplace(s, "\s+", " ")
-    s := RegExReplace(s, "[^a-z0-9 ]", "")
+    s := RegExReplace(s, "[^\p{L}\p{N} ]", "")
     return Trim(RegExReplace(s, " {2,}", " "))
 }
 

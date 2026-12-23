@@ -35,7 +35,7 @@ a checkbox or a button, each labeled with its key.
 | Key | What it does |
 |-----|--------------|
 | **F2** | Quick menu: every toggle and action as buttons, no shortcuts needed |
-| **F3** | Start/stop a damage phase by hand (only when manual mode is on) |
+| **F3** | Start/stop a recording by hand; takes over from a running automatic phase |
 | **F4** | Close protoDDT |
 | **F5** | Reload protoDDT (after editing settings.txt or the boss file) |
 | **F6** | Boss window: pick a boss manually, measure a boss, calibrate |
@@ -88,10 +88,15 @@ a checkbox or a button, each labeled with its key.
   immune-phase dims, menus, the character screen, one-frame flickers and
   1–2-second full-bar melts are all handled. If a phase turns out to be a
   visual artifact, it's thrown away as if it never happened.
-- Prefer full control? Set `Manually Start and Stop DPS Phases = true` and use
-  **F3** to start/stop phases yourself. Recording starts instantly and only F3
-  ends it: inventory trips, idle time, wipes and kills never stop, reset or
-  discard it.
+- Prefer full control? Press **F3** to start and stop a recording yourself. It
+  starts instantly and only F3 ends it: inventory trips, idle time, wipes and
+  kills never stop, reset or discard it. After a wipe or refill the damage keeps
+  adding up. A running automatic phase is saved first, and automatic phases
+  carry on once you stop. To record with F3 only, tick "Only record with F3" in
+  the F2 menu (`Manually Start and Stop DPS Phases = true`).
+- A kill in automatic mode is confirmed when the bar stays gone (10 seconds) or
+  the next boss's bar appears, because an open inventory looks the same at first.
+  If your last hits were too weak to explain the kill it takes 30 seconds.
 
 ## The graph
 
@@ -130,6 +135,12 @@ Everything a session produces lands in one folder per boss and day:
   can save it straight into `Boss_full_name+HP.txt`.
 - **"default" boss (in F6)** , pick this to track any boss without knowing its
   HP: damage shows as % of the bar instead of hit points.
+
+## Playing in another language
+
+Boss names are read off the screen, so they must match the boss file. Add a
+line with the name exactly as your game shows it and the same HP. Windows needs
+the matching OCR language pack. If a name can't be read, pick the boss in F6.
 
 ## The boss data file
 
