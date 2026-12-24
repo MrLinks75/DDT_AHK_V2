@@ -1122,6 +1122,19 @@ test_f3_takeover()
             hold(s, 97.003, 10)
         assert(s.recorded.Length = 1 && rec_is(s, 1, 2.997, 0.02), "a 1% misread is taken back, " (f3 ? "F3 " : "auto ") list(s))
     }
+    ; recorded live on CARL (01:04): the recording stopped 1s after such a dip
+    for f3 in [true, false] {
+        s := PhaseSim(), hold(s, 96.53, 2)
+        if f3
+            s.manual_start(), hold(s, 94.795, 2)  ; F3 filters shorter dips by itself
+        for v in [94.795, 94.795, 94.795, 94.795, 94.795, 94.479, 95.426, 95.11, 95.11, 96.372, 96.53, 95.268, 95.268, 95.426, 95.426, 94.953, 94.795, 94.637, 94.164, 96.53, 96.53]
+            hold(s, v, 0.12)
+        hold(s, 96.372, 1), s.end()
+        assert(s.max_total_seen > 100000 && rec_is(s, 1, 0.158, 0.02), "stopped 1s after a misread dip, " (f3 ? "F3 " : "auto ") list(s))
+    }
+    ; ...but the last real hits before a stop stay
+    s := PhaseSim(), hold(s, 100, 2), s.manual_start(), dmg(s, 100, 95, 5), hold(s, 95, 1), s.end()
+    assert(rec_is(s, 1, 5, 0.02), "real damage 1s before the stop is kept " list(s))
 }
 
 ; ============================================================

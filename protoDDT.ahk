@@ -153,7 +153,7 @@ global calibrating := 0       ; the calibration wizard is running
 global phase_min_hp := 999
 global phase_total_baseline := 999
 global phase_banked := 0      ; manual mode: damage from before a wipe / refill
-global phase_tail := 0        ; manual mode: hp% already gone that the 1.2s filter hasn't counted yet
+global phase_tail := 0        ; hp% to add if the phase stops now (F3: damage the 1.2s filter still holds), or, below 0, to take back (a misread dip)
 global kill_tick := 0         ; when the bar vanished in what may be a kill
 global kill_sure := false     ; the last damage was enough to finish the boss off
 global last_damage_event_tick := 0
@@ -1761,7 +1761,7 @@ end_dps_phase(dump_graph := false)
     global current_boss, current_dps, elapsed_time, boss_max_hp
     global phase_peak_dps, phase_hp_start, phase_hp_end, phase_killed, phase_ttfd
     global burst_hist, last_phase_summary, savePhaseHistory, phase_manual
-    global kill_tick, kill_sure, phase_tail, phase_min_hp, phase_lump, last_damage_event_tick, showDPSGraph
+    global kill_tick, kill_sure, phase_tail, phase_min_hp, phase_banked, phase_lump, last_damage_event_tick, showDPSGraph
     was_critical := Critical("On")  ; closing the script must not cut a save in half
     save_problem := ""
     if (dps_phase_active && !dump_graph)
@@ -1780,13 +1780,14 @@ end_dps_phase(dump_graph := false)
         }
         else  ; auto phases idle until the frozen timeout: that is not dps time
             end_tick := phase_manual ? 0 : last_damage_event_tick
-        ; F3 pressed while still shooting: add what the filter was holding back
-        if (!final_kill && phase_manual && phase_tail > 0)
+        ; F3 pressed while still shooting: add what the filter was holding back.
+        ; stopped just after a misread dip: take that back, it was no damage
+        if (!final_kill && (phase_tail < 0 || (phase_manual && phase_tail > 0)))
         {
-            total_damage += phase_tail * boss_max_hp / 100
-            phase_hp_end -= phase_tail
+            total_damage := Max(total_damage + phase_tail * boss_max_hp / 100, phase_banked)
+            phase_hp_end -= Max(phase_tail, 0)
             current_dps := elapsed_time > 0 ? Round(total_damage / elapsed_time, dmg_decimals()) : 0
-            burst_hist.Push([A_TickCount, total_damage, phase_hp_end, phase_lump])
+            burst_hist.Push([A_TickCount, total_damage, phase_hp_end, phase_lump + Min(phase_tail, 0) * boss_max_hp / 100])
         }
         if (end_tick > dps_start_time)
         {
@@ -2710,6 +2711,8 @@ calculateDPS(bossName)
                             tail_hp := Max(tail_hp, entry[2])
                     if (tail_hp > 0 && phase_min_hp - tail_hp <= maxInstantDropPercent)
                         phase_tail := Max(phase_min_hp - tail_hp, 0)
+                    if (above_since && A_TickCount - above_since >= 500)
+                        phase_tail := Min(phase_min_hp - above_low, 0)
                 }
                 ; burst-window samples for the 3s/5s/10s stats, ~10 per second
                 if (!burst_hist.Length || A_TickCount - burst_hist[burst_hist.Length][1] >= 100)
@@ -3334,7 +3337,7 @@ damage_test()
 }
 
 
-#HotIf edit_mode && MouseIsOverGraph()
+#HotIf IsSet(edit_mode) && edit_mode && MouseIsOverGraph()  ; the wheel can turn before startup is done
 WheelUp::graph_resize(1.08)
 WheelDown::graph_resize(1 / 1.08)
 #HotIf
