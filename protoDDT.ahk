@@ -1093,7 +1093,7 @@ short_num(v)
         return Round(v / 1000000, 1) "M"
     if (v >= 1000)
         return Round(v / 1000, v >= 100000 ? 0 : 1) "k"
-    return Round(v, 0)
+    return String(Round(v, 0))  ; the text drawing fails on a bare number, which blanked the whole graph
 }
 
 ; ---- quick menu (F2) ----

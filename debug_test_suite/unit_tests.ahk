@@ -939,6 +939,17 @@ test_numbers()
     top := 0
     for s in graph_samples
         top := Max(top, s[5])
+    ; recorded live on Crypt Security, Atraks and Taniks: blank until the peak passed 4000 dps
+    boss_max_hp := 12117
+    for total in [0, 242, 1204] {
+        graph_samples := [], elapsed_time := 0, total_damage := 0, add_graph_sample()
+        elapsed_time := 0.5, total_damage := total, add_graph_sample()
+        err := ""
+        try graph_render_body()
+        catch as e
+            err := e.Message
+        assert(err = "", "the graph draws at low dps, " total " damage " err)
+    }
     dps_phase_active := false, showDPSGraph := 0
     assert(top > 400000, "14: dps spike kept through thinning")
     assert(worst < 60, "14: slowest full redraw in 10 min: " Round(worst, 1) "ms (was 47ms+ for the math alone)")
